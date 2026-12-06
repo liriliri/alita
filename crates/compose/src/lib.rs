@@ -132,6 +132,8 @@ pub struct RenderPlan {
     pub camera: Camera,
     /// The viewport the plan was built for, in pixels.
     pub viewport: [u32; 2],
+    /// The colour behind everything, as linear RGB.
+    pub background: [f32; 3],
 }
 
 impl RenderPlan {
@@ -155,11 +157,22 @@ impl RenderPlan {
 ///
 /// Nodes that are hidden, that have no mesh, or that are not drawable are
 /// skipped. Selected nodes are flagged so the renderer can outline them.
-pub fn compose(scene: &Scene, camera: Camera, viewport: [u32; 2], selection: &[NodeId]) -> RenderPlan {
+///
+/// The background is the colour behind everything. It is given rather than
+/// decided here, because the colour is a matter of the theme and not of the
+/// scene.
+pub fn compose(
+    scene: &Scene,
+    camera: Camera,
+    viewport: [u32; 2],
+    selection: &[NodeId],
+    background: [f32; 3],
+) -> RenderPlan {
     let mut plan = RenderPlan {
         items: Vec::new(),
         camera,
         viewport,
+        background,
     };
 
     for id in scene.ids() {
@@ -260,12 +273,12 @@ pub fn shade(material: &MaterialParams, normal: Vec3, light_dir: Vec3) -> [f32; 
     let specular = diffuse.powf(specular_power) * (1.0 - material.roughness);
 
     let mut out = [0.0; 4];
-    for i in 0..3 {
-        let base = material.base_color[i];
+    for (channel, out) in material.base_color.iter().zip(out.iter_mut()) {
+        let base = *channel;
         let lit = base * (ambient + diffuse * 0.75) + specular * 0.3;
         // A metal surface takes its colour from the light rather than the base.
         let metal_tint = material.metallic * base;
-        out[i] = (lit * (1.0 - material.metallic) + metal_tint * diffuse).clamp(0.0, 1.0);
+        *out = (lit * (1.0 - material.metallic) + metal_tint * diffuse).clamp(0.0, 1.0);
     }
     out[3] = 1.0;
     out
@@ -286,9 +299,6 @@ pub fn linear_to_srgb(linear: f32) -> f32 {
         1.055 * c.powf(1.0 / 2.4) - 0.055
     }
 }
-
-/// A background colour for the viewport, as linear RGB.
-pub const BACKGROUND: [f32; 3] = [0.055, 0.06, 0.07];
 
 /// Pack a linear RGB colour into the bytes a framebuffer wants.
 pub fn pack_srgb(linear: [f32; 3]) -> [u8; 4] {
@@ -380,12 +390,23 @@ pub fn transformed(position: Vec3, model: &Mat4) -> Vec4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The background the tests draw behind the scene.
+    ///
+    /// It is the one the default theme asks for, so the colour the app
+    /// shows and the colour the tests draw are the same colour.
+    fn background() -> [f32; 3] {
+        alita_theme::Theme::StudioDark
+            .tokens()
+            .viewport_background
+            .normalized()
+    }
     use alita_scene::{default_scene, sample_scene};
 
     #[test]
     fn composing_draws_every_visible_mesh() {
         let scene = sample_scene();
-        let plan = compose(&scene, Camera::default(), [800, 600], &[]);
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
         assert_eq!(plan.item_count(), 3);
         assert!(plan.triangle_count() > 0);
     }
@@ -395,7 +416,7 @@ mod tests {
         let mut scene = sample_scene();
         let cube = scene.find_by_name("Cube").expect("cube");
         scene.node_mut(cube).unwrap().visible = false;
-        let plan = compose(&scene, Camera::default(), [800, 600], &[]);
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
         assert_eq!(plan.item_count(), 2);
     }
 
@@ -406,7 +427,7 @@ mod tests {
         // The cube sits at x = -2.5.
         scene
             .set_transform(cube, alita_geom::Transform::from_translation(Vec3::new(-2.5, 1.0, 0.0)));
-        let plan = compose(&scene, Camera::default(), [800, 600], &[]);
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
 
         let cube_item = plan
             .items
@@ -426,7 +447,7 @@ mod tests {
     fn the_selected_node_is_flagged() {
         let scene = sample_scene();
         let cube = scene.find_by_name("Cube").expect("cube");
-        let plan = compose(&scene, Camera::default(), [800, 600], &[cube]);
+        let plan = compose(&scene, Camera::default(), [800, 600], &[cube], background());
         let cube_item = plan
             .items
             .iter()

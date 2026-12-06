@@ -9,6 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+alita-theme = { workspace = true }
 alita-engine = { workspace = true }
 alita-scene = { workspace = true }
 alita-ui = { workspace = true }

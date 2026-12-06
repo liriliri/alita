@@ -59,6 +59,7 @@ it. The rule is checked by a tool, so it cannot quietly rot:
     crates/geom      L0   vectors, matrices, bounds, rays
     crates/mesh      L0   vertices and faces, and the primitives
     crates/scene     L1   the scene: objects, their tree, their materials
+    crates/theme     L1   the palettes the app is drawn with
     crates/ops       L2   the modelling operations
     crates/compose   L3   a scene turned into a plan of things to draw
     crates/gpu       L3   the wgpu renderer that draws the plan
@@ -67,6 +68,26 @@ it. The rule is checked by a tool, so it cannot quietly rot:
 
 The engine sits above the rendering, and the shell above the engine, so the
 modelling rules can be tested with no window and no GPU.
+
+## Themes
+
+The window is drawn in one of three palettes. View, Theme picks another one
+while the app is running, and the desktop app takes one from the command
+line:
+
+    cargo run -p alita -- --theme studio-light
+
+| | |
+|---|---|
+| Studio Dark | Near black surfaces, a violet accent. The default. |
+| Studio Light | The same system on light surfaces. |
+| Midnight | Very dark, a cold blue accent, square corners. |
+
+The palette lives in its own crate, below the window and below the renderer,
+so the 3D scene sits in the colour the palette asks for. The command line
+uses the same palettes:
+
+    cargo run -p alita-cli -- render --output picture.png --theme midnight
 
 ## Everything is a command
 

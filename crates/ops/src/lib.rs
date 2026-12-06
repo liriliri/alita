@@ -315,13 +315,9 @@ pub fn subdivide_face(mesh: &Mesh, face_index: usize) -> Result<Mesh, OpError> {
     }
 
     // The old face becomes the middle quad, and the corners become triangles.
-    let mut ring = Vec::with_capacity(n);
-    for i in 0..n {
-        ring.push(new_indices[i][0]);
-    }
-    for i in (0..n).rev() {
-        ring.push(new_indices[i][1]);
-    }
+    let mut ring = Vec::with_capacity(n * 2);
+    ring.extend(new_indices.iter().map(|pair| pair[0]));
+    ring.extend(new_indices.iter().rev().map(|pair| pair[1]));
     out.faces[face_index] = Face::new(ring);
 
     // Four corner faces around the original.

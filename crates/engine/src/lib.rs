@@ -804,12 +804,7 @@ fn run_viewport_orbit(session: &mut Session, args: &Value) -> Result<Value> {
     let distance = param_f32(args, "distance", session.camera.position.length())?;
 
     let target = session.camera.target;
-    let position = target
-        + Vec3::new(
-            distance * yaw.cos() * pitch.cos(),
-            distance * pitch.sin(),
-            distance * yaw.sin() * pitch.cos(),
-        );
+    let position = alita_geom::spherical_position(target, distance, yaw, pitch);
     session.camera = Camera::orbit(position, target);
     Ok(json!({"position": session.camera.position.to_array()}))
 }

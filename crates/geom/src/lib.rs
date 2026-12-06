@@ -257,6 +257,31 @@ pub fn ray_aabb(ray: &Ray, bounds: &Aabb) -> Option<(f32, f32)> {
     Some((t_min.max(0.0), t_max))
 }
 
+/// The angles of a point around a target: the yaw around the vertical axis
+/// and the pitch above the horizon.
+///
+/// The yaw is measured so that the point sits at x = r cos(yaw) and
+/// z = r sin(yaw). This is the convention the camera uses everywhere, so the
+/// pointer and the orbit command turn it the same way.
+pub fn spherical_angles(offset: Vec3) -> (f32, f32) {
+    let radius = offset.length().max(1e-6);
+    let yaw = offset.z.atan2(offset.x);
+    let pitch = (offset.y / radius).clamp(-1.0, 1.0).asin();
+    (yaw, pitch)
+}
+
+/// A point on the sphere around a target, from its angles.
+///
+/// The angles are the ones [spherical_angles] gives.
+pub fn spherical_position(target: Vec3, radius: f32, yaw: f32, pitch: f32) -> Vec3 {
+    target
+        + Vec3::new(
+            radius * yaw.cos() * pitch.cos(),
+            radius * pitch.sin(),
+            radius * yaw.sin() * pitch.cos(),
+        )
+}
+
 /// Intersect a ray with an infinite plane, returning the distance along the ray.
 ///
 /// Returns None when the ray runs parallel to the plane.
@@ -394,6 +419,30 @@ impl Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_orbit_angles_round_trip() {
+        for (yaw, pitch) in [(0.0, 0.0), (0.9, 0.4), (-1.3, -0.6), (2.5, 1.2)] {
+            let target = Vec3::new(1.0, 2.0, 3.0);
+            let point = spherical_position(target, 5.0, yaw, pitch);
+            let (back_yaw, back_pitch) = spherical_angles(point - target);
+            assert!(
+                (back_yaw - yaw).abs() < 1e-4,
+                "yaw {yaw} came back as {back_yaw}"
+            );
+            assert!(
+                (back_pitch - pitch).abs() < 1e-4,
+                "pitch {pitch} came back as {back_pitch}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_orbit_keeps_the_distance_to_the_target() {
+        let target = Vec3::new(4.0, -1.0, 2.0);
+        let point = spherical_position(target, 7.5, 1.2, -0.4);
+        assert!((point.distance(target) - 7.5).abs() < 1e-3);
+    }
 
     #[test]
     fn empty_box_is_empty_and_grows() {

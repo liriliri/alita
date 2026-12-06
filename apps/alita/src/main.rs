@@ -9,6 +9,7 @@
 //! same actions are available from the command line.
 
 use alita_gpu::Renderer;
+use alita_theme::Theme;
 use alita_ui::AlitaApp;
 use eframe::egui;
 
@@ -42,6 +43,33 @@ impl eframe::App for App {
     }
 }
 
+/// The theme to start with, read from the command line.
+///
+/// The window is drawn in the dark theme unless "--theme" says otherwise, as
+/// in "--theme studio-light" or "--theme=studio-light". A name that is not a
+/// theme is reported and the dark theme is used.
+fn theme_from_args() -> Theme {
+    let mut args = std::env::args().skip(1);
+    let mut theme = Theme::StudioDark;
+    while let Some(arg) = args.next() {
+        let name = if let Some(name) = arg.strip_prefix("--theme=") {
+            Some(name.to_string())
+        } else if arg == "--theme" {
+            args.next()
+        } else {
+            None
+        };
+        let Some(name) = name else {
+            continue;
+        };
+        match Theme::from_name(&name) {
+            Some(found) => theme = found,
+            None => eprintln!("unknown theme '{name}', using {}", theme.label()),
+        }
+    }
+    theme
+}
+
 /// The window options.
 fn native_options() -> eframe::NativeOptions {
     let viewport = egui::ViewportBuilder::default()
@@ -57,12 +85,14 @@ fn native_options() -> eframe::NativeOptions {
 fn main() -> eframe::Result {
     env_logger::init();
 
+    let theme = theme_from_args();
     let options = native_options();
     eframe::run_native(
         "Alita",
         options,
         Box::new(|cc| {
             let mut app = App::new();
+            app.ui.set_theme(theme);
 
             // egui owns the device, so the renderer uses it rather than
             // creating one of its own.

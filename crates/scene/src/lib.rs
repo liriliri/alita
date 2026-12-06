@@ -174,12 +174,11 @@ impl Scene {
         removed.sort_unstable();
 
         // Detach from the parent.
-        if let Some(node) = self.nodes.get(id.index()) {
-            if let Some(parent) = node.parent {
-                if let Some(pn) = self.nodes.get_mut(parent.index()) {
-                    pn.children.retain(|c| *c != id);
-                }
-            }
+        let parent = self.nodes.get(id.index()).and_then(|node| node.parent);
+        if let Some(parent) = parent
+            && let Some(pn) = self.nodes.get_mut(parent.index())
+        {
+            pn.children.retain(|c| *c != id);
         }
         self.roots.retain(|r| *r != id);
 

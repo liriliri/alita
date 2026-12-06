@@ -12,11 +12,14 @@
 
 use alita_compose::{Camera, RenderPlan, compose, pick};
 use alita_engine::{Registry, Session, dispatch};
-use alita_geom::Vec3;
+use alita_geom::{Vec3, spherical_angles, spherical_position};
 use alita_gpu::Renderer;
 use alita_scene::NodeId;
+use alita_theme::Theme;
 use egui::{Context, Key, RichText, Vec2};
 use std::sync::{Arc, Mutex};
+
+pub mod theme;
 
 /// The state the UI keeps between frames.
 pub struct AlitaApp {
@@ -30,6 +33,13 @@ pub struct AlitaApp {
     drag: Option<Drag>,
     /// Whether the viewport is showing the settings instead of the scene.
     show_settings: bool,
+    /// The palette the window is drawn with.
+    theme: Theme,
+    /// The theme that was last written into the egui context.
+    ///
+    /// The styles are only written when the theme changes, because writing
+    /// them marks the whole window as needing a repaint.
+    applied_theme: Option<Theme>,
     /// The renderer that draws the scene. It is shared with the paint
     /// callback, which runs while egui's render pass is open.
     renderer: Arc<Mutex<Option<Renderer>>>,
@@ -94,6 +104,8 @@ impl AlitaApp {
             last_error: None,
             drag: None,
             show_settings: false,
+            theme: Theme::StudioDark,
+            applied_theme: None,
             renderer: Arc::new(Mutex::new(None)),
             viewport: [1280, 720],
             viewport_rect: egui::Rect::NOTHING,
@@ -107,6 +119,18 @@ impl AlitaApp {
             session,
             ..Self::new()
         }
+    }
+
+    /// The palette the window is drawn with.
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    /// Draw the window in another palette.
+    ///
+    /// The change takes effect on the next frame.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
     }
 
     /// Show or hide the settings panel.
@@ -157,12 +181,16 @@ impl AlitaApp {
     }
 
     /// The scene, turned into something drawable.
+    ///
+    /// The background comes from the theme, so the scene sits in the colour
+    /// the palette asks for.
     pub fn plan(&self, viewport: [u32; 2]) -> RenderPlan {
         compose(
             &self.session.scene,
             self.session.camera,
             viewport,
             &self.session.selection,
+            self.theme.tokens().viewport_background.normalized(),
         )
     }
 
@@ -183,6 +211,10 @@ impl AlitaApp {
 
     /// The panels, drawn into the root Ui.
     pub fn panels(&mut self, ui: &mut egui::Ui) {
+        // The theme is written here, so every way of drawing the window
+        // draws it in the same palette.
+        self.apply_theme(ui.ctx());
+
         self.menu_bar(ui);
         self.bottom_panel(ui);
         self.left_panel(ui);
@@ -208,6 +240,18 @@ impl AlitaApp {
     pub fn draw_in(&mut self, ui: &mut egui::Ui) {
         self.render_scene();
         self.panels(ui);
+    }
+
+    /// Write the theme into the egui context, if it has changed.
+    ///
+    /// The styles are only written when the theme changes, because writing
+    /// them marks the whole window as needing a repaint.
+    fn apply_theme(&mut self, ctx: &Context) {
+        if self.applied_theme == Some(self.theme) {
+            return;
+        }
+        theme::apply(ctx, self.theme);
+        self.applied_theme = Some(self.theme);
     }
 
     /// Render the scene into the offscreen texture.
@@ -266,6 +310,16 @@ impl AlitaApp {
                         if title == "View" {
                             ui.separator();
                             ui.checkbox(&mut self.show_settings, "Settings");
+                            ui.separator();
+                            ui.menu_button("Theme", |ui| {
+                                for theme in Theme::ALL {
+                                    let selected = theme == self.theme;
+                                    if ui.selectable_label(selected, theme.label()).clicked() {
+                                        self.theme = theme;
+                                        ui.close();
+                                    }
+                                }
+                            });
                         }
                     });
                 }
@@ -677,9 +731,8 @@ impl AlitaApp {
                     state.travel += delta;
                     let target = self.session.camera.target;
                     let radius = self.session.camera.position.distance(target).max(0.01);
-                    let yaw = state.start_yaw - state.travel.x as f32 * 0.01;
-                    let pitch =
-                        (state.start_pitch - state.travel.y as f32 * 0.01).clamp(-1.5, 1.5);
+                    let yaw = state.start_yaw - state.travel.x * 0.01;
+                    let pitch = (state.start_pitch - state.travel.y * 0.01).clamp(-1.5, 1.5);
                     let position = spherical_position(target, radius, yaw, pitch);
                     self.session.camera = Camera::orbit(position, target);
                 } else {
@@ -688,7 +741,7 @@ impl AlitaApp {
                     // offset, so every frame sends only the step since the
                     // last one. Sending the whole distance again would push
                     // the object away from the pointer.
-                    let step = right * (delta.x as f32 * scale) + up * (-delta.y as f32 * scale);
+                    let step = right * (delta.x * scale) + up * (-delta.y * scale);
                     let args = serde_json::json!({
                         "node": state.node.0,
                         "offset": step.to_array(),
@@ -698,13 +751,13 @@ impl AlitaApp {
             }
         }
 
-        if response.drag_stopped() {
-            if let Some(state) = self.drag.take() {
-                // The drag ran a command on every frame, so the undo stack
-                // grew once per frame. Collapsing it leaves the whole drag
-                // as a single step.
-                self.session.collapse_undo_to(state.undo_depth + 1);
-            }
+        if response.drag_stopped()
+            && let Some(state) = self.drag.take()
+        {
+            // The drag ran a command on every frame, so the undo stack grew
+            // once per frame. Collapsing it leaves the whole drag as a
+            // single step.
+            self.session.collapse_undo_to(state.undo_depth + 1);
         }
 
         // A plain click selects whatever is under the pointer.
@@ -753,29 +806,6 @@ impl AlitaApp {
         let distance = camera.position.distance(camera.target);
         2.0 * distance * (camera.fov_y * 0.5).tan() / height
     }
-}
-
-/// The angles of a point around a target: the yaw around the vertical
-/// axis and the pitch above the horizon.
-///
-/// The yaw is measured so that the point sits at x = r cos(yaw) and
-/// z = r sin(yaw). This is the convention the engine's orbit command uses,
-/// so the pointer and the command turn the camera the same way.
-fn spherical_angles(offset: Vec3) -> (f32, f32) {
-    let radius = offset.length().max(1e-6);
-    let yaw = offset.z.atan2(offset.x);
-    let pitch = (offset.y / radius).clamp(-1.0, 1.0).asin();
-    (yaw, pitch)
-}
-
-/// A point on the sphere around a target, from its angles.
-fn spherical_position(target: Vec3, radius: f32, yaw: f32, pitch: f32) -> Vec3 {
-    target
-        + Vec3::new(
-            radius * yaw.cos() * pitch.cos(),
-            radius * pitch.sin(),
-            radius * yaw.sin() * pitch.cos(),
-        )
 }
 
 /// A menu entry's label, with its shortcut.
@@ -852,23 +882,6 @@ mod tests {
     }
 
     #[test]
-    fn the_orbit_angles_round_trip() {
-        for (yaw, pitch) in [(0.0, 0.0), (0.9, 0.4), (-1.3, -0.6), (2.5, 1.2)] {
-            let target = Vec3::new(1.0, 2.0, 3.0);
-            let point = spherical_position(target, 5.0, yaw, pitch);
-            let (back_yaw, back_pitch) = spherical_angles(point - target);
-            assert!(
-                (back_yaw - yaw).abs() < 1e-4,
-                "yaw {yaw} came back as {back_yaw}"
-            );
-            assert!(
-                (back_pitch - pitch).abs() < 1e-4,
-                "pitch {pitch} came back as {back_pitch}"
-            );
-        }
-    }
-
-    #[test]
     fn the_pointer_orbits_the_same_way_the_engine_does() {
         let mut app = AlitaApp::new();
         app.run_command(
@@ -914,11 +927,13 @@ mod tests {
         let mut app = AlitaApp::new();
 
         // The shortcut is pressed the way a keyboard sends it.
-        let mut raw = egui::RawInput::default();
-        raw.screen_rect = Some(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(1280.0, 720.0),
-        ));
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
         // The command key is held down, and the comma key is pressed.
         raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers {
             command: true,
@@ -944,6 +959,43 @@ mod tests {
         output.textures_delta.clear();
 
         assert!(app.show_settings, "the settings panel should be open");
+    }
+
+    #[test]
+    fn the_theme_can_be_changed() {
+        let mut app = AlitaApp::new();
+        assert_eq!(app.theme(), Theme::StudioDark);
+        app.set_theme(Theme::Midnight);
+        assert_eq!(app.theme(), Theme::Midnight);
+    }
+
+    #[test]
+    fn the_scene_sits_in_the_colour_the_theme_asks_for() {
+        let mut app = AlitaApp::new();
+        let dark = app.plan([800, 600]).background;
+        app.set_theme(Theme::StudioLight);
+        let light = app.plan([800, 600]).background;
+
+        assert_ne!(dark, light, "the theme does not reach the scene");
+        assert_eq!(
+            light,
+            Theme::StudioLight.tokens().viewport_background.normalized()
+        );
+    }
+
+    #[test]
+    fn the_theme_reaches_the_window() {
+        let ctx = egui::Context::default();
+        let mut app = AlitaApp::new();
+        app.set_theme(Theme::StudioLight);
+        app.ui(&ctx);
+
+        let surface = Theme::StudioLight.tokens().surface;
+        let visuals = &ctx.style_of(egui::Theme::Dark).visuals;
+        assert_eq!(
+            visuals.panel_fill,
+            egui::Color32::from_rgb(surface.r, surface.g, surface.b)
+        );
     }
 
     #[test]

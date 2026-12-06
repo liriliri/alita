@@ -12,6 +12,7 @@ repository = "https://github.com/liriliri/alita"
 
 [workspace.dependencies]
 # internal crates
+alita-theme = { path = "crates/theme" }
 alita-geom = { path = "crates/geom" }
 alita-mesh = { path = "crates/mesh" }
 alita-scene = { path = "crates/scene" }

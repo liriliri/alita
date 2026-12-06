@@ -147,6 +147,7 @@ dependencies = [
  "alita-engine",
  "alita-gpu",
  "alita-scene",
+ "alita-theme",
  "alita-ui",
  "eframe",
  "egui",
@@ -164,6 +165,7 @@ dependencies = [
  "alita-engine",
  "alita-gpu",
  "alita-scene",
+ "alita-theme",
  "clap",
  "env_logger",
  "log",
@@ -178,6 +180,7 @@ dependencies = [
  "alita-geom",
  "alita-mesh",
  "alita-scene",
+ "alita-theme",
  "bytemuck",
  "glam",
 ]
@@ -251,6 +254,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "alita-theme"
+version = "0.1.0"
+
+[[package]]
 name = "alita-ui"
 version = "0.1.0"
 dependencies = [
@@ -259,6 +266,7 @@ dependencies = [
  "alita-geom",
  "alita-gpu",
  "alita-scene",
+ "alita-theme",
  "eframe",
  "egui",
  "egui-wgpu",

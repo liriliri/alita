@@ -34,8 +34,9 @@ const TABLE: &[(&str, Class)] = &[
     // L0: the foundation. These depend on nothing of ours.
     ("geom", Class::Layer(0)),
     ("mesh", Class::Layer(0)),
-    // L1: the document model.
+    // L1: the document model, and the palettes it is drawn with.
     ("scene", Class::Layer(1)),
+    ("theme", Class::Layer(1)),
     // L2: the operations on a document.
     ("ops", Class::Layer(2)),
     // L3: turning a document into something drawable.

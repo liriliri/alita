@@ -8,6 +8,7 @@ use alita_compose::compose;
 use alita_engine::{Registry, Session, dispatch};
 use alita_gpu::Renderer;
 use alita_scene::NodeId;
+use alita_theme::Theme;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 
@@ -53,6 +54,9 @@ enum Command {
         /// Commands to run before the picture is taken.
         #[arg(long)]
         command: Vec<String>,
+        /// The theme to draw with: studio-dark, studio-light or midnight.
+        #[arg(long, default_value = "studio-dark")]
+        theme: String,
     },
     /// Start a script of commands, one per line, each a JSON object with an
     /// "id" and its "args".
@@ -100,12 +104,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             width,
             height,
             command,
+            theme,
         }) => {
+            let theme = Theme::from_name(&theme)
+                .ok_or_else(|| std::io::Error::other(format!("unknown theme '{theme}'")))?;
             let mut session = Session::new();
             for line in &command {
                 run_script_line(&mut session, &registry, line)?;
             }
-            render(&session, &output, width, height)?;
+            render(&session, &output, width, height, theme)?;
             Ok(())
         }
         Some(Command::Script { path }) => {
@@ -183,12 +190,14 @@ fn render(
     output: &str,
     width: u32,
     height: u32,
+    theme: Theme,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let plan = compose(
         &session.scene,
         session.camera,
         [width, height],
         &session.selection,
+        theme.tokens().viewport_background.normalized(),
     );
 
     let mut renderer = Renderer::new(width, height)?;
@@ -227,8 +236,8 @@ fn write_png(
 
     // The header: the image's size and its colour type.
     let mut header = Vec::new();
-    header.extend_from_slice(&(width as u32).to_be_bytes());
-    header.extend_from_slice(&(height as u32).to_be_bytes());
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
     header.push(8); // The bit depth.
     header.push(6); // The colour type: RGBA.
     header.push(0); // The compression method.

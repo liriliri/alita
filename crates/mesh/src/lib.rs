@@ -426,7 +426,7 @@ pub fn plane(size: f32, segments: u32) -> Mesh {
         }
     }
 
-    let stride = segments as u32 + 1;
+    let stride = segments + 1;
     for row in 0..segments {
         for col in 0..segments {
             let a = row * stride + col;
@@ -461,7 +461,7 @@ pub fn sphere(radius: f32, segments: u32, rings: u32) -> Mesh {
         }
     }
 
-    let stride = segments as u32 + 1;
+    let stride = segments + 1;
     for ring in 0..rings {
         for seg in 0..segments {
             let a = ring * stride + seg;

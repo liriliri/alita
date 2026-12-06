@@ -30,10 +30,6 @@ pub struct Globals {
     pub light_direction: [f32; 3],
     /// The strength of the ambient light.
     pub ambient: f32,
-    /// The colour of the sky, used as the background.
-    pub background: [f32; 3],
-    /// Unused, but the struct must be a multiple of 16 bytes.
-    pub _pad: f32,
 }
 
 /// The shader the scene is drawn with.
@@ -45,8 +41,6 @@ struct Globals {
     view_projection: mat4x4<f32>,
     light_direction: vec3<f32>,
     ambient: f32,
-    background: vec3<f32>,
-    _pad: f32,
 };
 
 struct VertexInput {
@@ -63,6 +57,15 @@ struct VertexOutput {
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 
+/// Turns a colour from linear light into gamma space.
+fn linear_to_srgb(c: f32) -> f32 {
+    let v = clamp(c, 0.0, 1.0);
+    if v <= 0.0031308 {
+        return v * 12.92;
+    }
+    return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
 @vertex
 fn vertex_main(input: VertexInput) -> VertexOutput {
     var out: VertexOutput;
@@ -78,20 +81,27 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let light = normalize(globals.light_direction);
     let diffuse = max(dot(normal, light), 0.0);
     let shade = globals.ambient + diffuse * 0.75;
-    return vec4<f32>(input.color.rgb * shade, input.color.a);
+    let lit = input.color.rgb * shade;
+    return vec4<f32>(
+        linear_to_srgb(lit.r),
+        linear_to_srgb(lit.g),
+        linear_to_srgb(lit.b),
+        input.color.a,
+    );
 }
 "#;
 
 /// The shader the ground grid is drawn with.
 ///
 /// The grid fades out with distance so the horizon does not turn into noise.
+///
+/// The greys it draws are already in gamma space, because they are the
+/// colour of a line on the screen and not a lit surface.
 const GRID_SHADER: &str = r#"
 struct Globals {
     view_projection: mat4x4<f32>,
     light_direction: vec3<f32>,
     ambient: f32,
-    background: vec3<f32>,
-    _pad: f32,
 };
 
 struct VertexOutput {
@@ -239,7 +249,11 @@ impl Renderer {
 
         // The offscreen target is RGBA, so a readback gives the bytes in the
         // order an image file expects.
-        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        // A plain unorm target, in gamma space: the shader turns its
+        // linear light into gamma space itself, and the display reads the
+        // bytes as gamma space. The window draws into the same kind of
+        // target, so both paths give the same picture.
+        let format = wgpu::TextureFormat::Rgba8Unorm;
         Ok(Self::with_device(device, queue, format, width, height))
     }
 
@@ -581,8 +595,6 @@ impl Renderer {
             view_projection: camera.view_projection(aspect).to_cols_array_2d(),
             light_direction: [-0.4, 0.8, 0.45],
             ambient: 0.25,
-            background: alita_compose::BACKGROUND,
-            _pad: 0.0,
         }
     }
 
@@ -635,9 +647,9 @@ impl Renderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: alita_compose::BACKGROUND[0] as f64,
-                            g: alita_compose::BACKGROUND[1] as f64,
-                            b: alita_compose::BACKGROUND[2] as f64,
+                            r: plan.background[0] as f64,
+                            g: plan.background[1] as f64,
+                            b: plan.background[2] as f64,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -659,12 +671,12 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_bind_group, &[]);
 
             // The grid goes first, so the objects sit on top of it.
-            if self.grid_vertex_count > 0 {
-                if let Some(buffer) = &self.grid_buffer {
-                    pass.set_pipeline(&self.grid_pipeline);
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(0..self.grid_vertex_count, 0..1);
-                }
+            if self.grid_vertex_count > 0
+                && let Some(buffer) = &self.grid_buffer
+            {
+                pass.set_pipeline(&self.grid_pipeline);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..self.grid_vertex_count, 0..1);
             }
 
             pass.set_pipeline(&self.scene_pipeline);
@@ -881,8 +893,6 @@ mod tests {
             view_projection: camera.view_projection(1.5).to_cols_array_2d(),
             light_direction: [0.0, 1.0, 0.0],
             ambient: 0.25,
-            background: alita_compose::BACKGROUND,
-            _pad: 0.0,
         };
         // The matrix is not the identity, so the camera is really in there.
         assert_ne!(globals.view_projection[3][3], 1.0);

@@ -10,6 +10,7 @@ which job may lean on which.
     L0   geom      vectors, matrices, bounds, rays
     L0   mesh      vertices, faces, primitives
     L1   scene     objects, their tree, their materials
+    L1   theme     the palettes the app is drawn with
     L2   ops       the modelling operations
     L3   compose   a scene turned into a plan of things to draw
     L3   gpu       the wgpu renderer
@@ -100,6 +101,28 @@ travel to them. It does not read them back every frame: the camera's own
 angle is the base for the next frame, so adding the frame's travel to it
 would make the camera turn faster and faster.
 
+## Where the colour is turned from light into pixels
+
+The lighting is done in linear light, because that is where light adds up
+correctly. The picture is then turned into gamma space, because that is
+where a display reads it.
+
+That conversion happens in the shader, at the end of the fragment stage, and
+every target the picture is drawn into is a plain unorm texture that the
+display reads as gamma space. The window draws into egui's target, and the
+command line draws into one of its own, so both take the same path and give
+the same picture.
+
+This is worth stating because the two halves can disagree. The command line
+once drew into an sRGB texture while the window drew into a plain one, and
+the shader wrote linear light into both: the command line's picture came out
+in the right gamma and the window's came out too dark, and the background
+colour, which is a gamma value, came out light in the command line and right
+in the window. One convention, applied everywhere, is the fix.
+
+The grid is drawn in gamma space already, because a grid line is the colour
+of a line on the screen and not a lit surface.
+
 ## The history
 
 Every change pushes a snapshot of the scene and the selection onto the undo
@@ -118,6 +141,26 @@ is then a single step, which is what the user expects.
 The settings panel is the one thing in the window that is not a command. It
 shows what the app knows about the camera, the renderer and the scene, and
 changes nothing in the model, so it has nothing to undo.
+
+## Why the theme is its own crate
+
+A palette is a set of colours and shapes and nothing else, so it sits at
+L1, below both the window and the renderer. The window reads it to build
+egui's styles; the renderer reads it for the colour behind the scene. Neither
+of them knows about the other.
+
+The colour behind the scene travels with the render plan rather than being a
+constant in the compose step. A plan says what to draw, and the colour
+behind it is part of that, so the one that asks for the picture decides what
+it looks like.
+
+A theme is not a command. It changes nothing in the model, so there is
+nothing to undo, and putting it in the engine would have put a window
+concern inside the engine.
+
+The tokens are written as hex values in sRGB, the way a designer writes
+them, and the renderer works in that same space, so a colour written in the
+palette is the colour on the screen.
 
 ## What is not here yet
 

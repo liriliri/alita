@@ -1,0 +1,20 @@
+[package]
+name = "alita-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alita-engine = { workspace = true }
+alita-scene = { workspace = true }
+alita-compose = { workspace = true }
+alita-gpu = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+env_logger = { workspace = true }
+log = { workspace = true }

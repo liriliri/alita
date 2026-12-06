@@ -1,0 +1,14 @@
+[package]
+name = "alita-mesh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alita-geom = { workspace = true }
+glam = { workspace = true }
+serde = { workspace = true }

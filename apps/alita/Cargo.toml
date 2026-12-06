@@ -1,0 +1,22 @@
+[package]
+name = "alita"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alita-engine = { workspace = true }
+alita-scene = { workspace = true }
+alita-ui = { workspace = true }
+alita-gpu = { workspace = true }
+alita-compose = { workspace = true }
+eframe = { workspace = true, features = ["wgpu", "accesskit", "wayland", "x11", "default_fonts"] }
+egui = { workspace = true, features = ["default_fonts"] }
+egui-wgpu = { workspace = true }
+wgpu = { workspace = true }
+env_logger = { workspace = true }
+log = { workspace = true }

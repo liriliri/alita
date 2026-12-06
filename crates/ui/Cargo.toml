@@ -1,0 +1,23 @@
+[package]
+name = "alita-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alita-geom = { workspace = true }
+alita-scene = { workspace = true }
+alita-engine = { workspace = true }
+alita-compose = { workspace = true }
+alita-gpu = { workspace = true }
+egui = { workspace = true }
+serde_json = { workspace = true }
+eframe = { workspace = true }
+egui-wgpu = { workspace = true }
+wgpu = { workspace = true }
+glam = { workspace = true }
+log = { workspace = true }

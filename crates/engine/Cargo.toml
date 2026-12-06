@@ -1,0 +1,21 @@
+[package]
+name = "alita-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alita-geom = { workspace = true }
+alita-mesh = { workspace = true }
+alita-scene = { workspace = true }
+alita-ops = { workspace = true }
+alita-compose = { workspace = true }
+glam = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }

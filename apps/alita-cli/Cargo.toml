@@ -13,8 +13,10 @@ alita-theme = { workspace = true }
 alita-engine = { workspace = true }
 alita-scene = { workspace = true }
 alita-compose = { workspace = true }
+alita-canvas = { workspace = true }
 alita-gpu = { workspace = true }
 clap = { workspace = true }
+image = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 env_logger = { workspace = true }

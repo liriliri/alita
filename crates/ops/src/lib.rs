@@ -74,8 +74,13 @@ pub fn extrude_face(mesh: &Mesh, face_index: usize, distance: f32) -> Result<Mes
     let mut out = mesh.clone();
     // New vertices, one per corner of the face, offset along the normal.
     let mut ring = Vec::with_capacity(vertices.len());
-    for v in &vertices {
+    for (i, v) in vertices.iter().enumerate() {
         let index = out.add_vertex(*v + normal * distance);
+        // The new corner sits over the old one, so it keeps its place on
+        // the picture.
+        if mesh.has_uvs() {
+            out.set_uv(index, mesh.uv_of(source.indices[i]));
+        }
         ring.push(index);
     }
 
@@ -129,8 +134,13 @@ pub fn extrude_faces(
         let normal = mesh.face_normal(fi).unwrap_or(Vec3::Y);
 
         let mut ring = Vec::with_capacity(vertices.len());
-        for v in &vertices {
+        for (i, v) in vertices.iter().enumerate() {
             let index = out.add_vertex(*v + normal * distance);
+            // The new corner sits over the old one, so it keeps its place
+            // on the picture.
+            if mesh.has_uvs() {
+                out.set_uv(index, mesh.uv_of(mesh.faces[fi].indices[i]));
+            }
             ring.push(index);
         }
         offset_map.push((fi, ring));
@@ -249,6 +259,12 @@ pub fn subdivide(mesh: &Mesh) -> Result<Mesh, OpError> {
                     let pa = mesh.positions[a as usize];
                     let pb = mesh.positions[b as usize];
                     let index = out.add_vertex((pa + pb) * 0.5);
+                    if mesh.has_uvs() {
+                        // The middle of an edge sits halfway along the
+                        // picture as well.
+                        let uv = (mesh.uv_of(a) + mesh.uv_of(b)) * 0.5;
+                        out.set_uv(index, uv);
+                    }
                     midpoints.push((key.0, key.1, index));
                     index
                 }
@@ -260,7 +276,11 @@ pub fn subdivide(mesh: &Mesh) -> Result<Mesh, OpError> {
         // rather than referring back to the original.
         let mut corners = Vec::with_capacity(n);
         for &i in &face.indices {
-            corners.push(out.add_vertex(mesh.positions[i as usize]));
+            let corner = out.add_vertex(mesh.positions[i as usize]);
+            if mesh.has_uvs() {
+                out.set_uv(corner, mesh.uv_of(i));
+            }
+            corners.push(corner);
         }
 
         // One quad per corner of the original face.
@@ -311,6 +331,11 @@ pub fn subdivide_face(mesh: &Mesh, face_index: usize) -> Result<Mesh, OpError> {
         let next = vertices[(i + 1) % n];
         let a = out.add_vertex((prev + curr) * 0.5);
         let b = out.add_vertex((curr + next) * 0.5);
+        if mesh.has_uvs() {
+            // The middle of an edge sits halfway along the picture as well.
+            out.set_uv(a, (mesh.uv_of(face.indices[(i + n - 1) % n]) + mesh.uv_of(face.indices[i])) * 0.5);
+            out.set_uv(b, (mesh.uv_of(face.indices[i]) + mesh.uv_of(face.indices[(i + 1) % n])) * 0.5);
+        }
         new_indices.push(vec![a, b]);
     }
 
@@ -324,6 +349,9 @@ pub fn subdivide_face(mesh: &Mesh, face_index: usize) -> Result<Mesh, OpError> {
     for i in 0..n {
         let prev = (i + n - 1) % n;
         let corner = out.add_vertex(vertices[i]);
+        if mesh.has_uvs() {
+            out.set_uv(corner, mesh.uv_of(face.indices[i]));
+        }
         let a = new_indices[prev][1];
         let b = new_indices[i][0];
         let c = new_indices[i][1];
@@ -364,8 +392,16 @@ pub fn translate_vertices(mesh: &Mesh, selection: &[u32], offset: Vec3) -> Resul
 pub fn merge(primary: &Mesh, secondary: &Mesh, offset: Vec3) -> Mesh {
     let mut out = primary.clone();
     let base = out.positions.len() as u32;
+    let keep_uvs = out.has_uvs() && secondary.has_uvs();
     for p in &secondary.positions {
         out.add_vertex(*p + offset);
+    }
+    if keep_uvs {
+        // The second mesh's vertices follow the first mesh's, so its
+        // coordinates follow them too.
+        out.uvs[base as usize..].copy_from_slice(&secondary.uvs);
+    } else {
+        out.uvs.clear();
     }
     out.normals.extend_from_slice(&secondary.normals);
     for face in &secondary.faces {

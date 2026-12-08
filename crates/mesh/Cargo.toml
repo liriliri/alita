@@ -11,4 +11,5 @@ workspace = true
 [dependencies]
 alita-geom = { workspace = true }
 glam = { workspace = true }
+earcut = { workspace = true }
 serde = { workspace = true }

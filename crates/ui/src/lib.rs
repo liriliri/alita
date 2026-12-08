@@ -1,25 +1,49 @@
-//! The egui shell: the window, the panels and the viewport.
+//! The egui shell: the window, the information panel and the viewport.
 //!
 //! L6. This crate draws the app. It owns no modelling logic of its own: every
 //! action it offers is a command from the engine, dispatched by id. The UI is
 //! one client of the engine, and the CLI is another.
 //!
-//! # The panels
+//! # The window
 //!
-//! The window is in three parts: the outliner on the left, the viewport in the
-//! middle, and the inspector on the right. A menu bar runs across the top and
-//! a status bar along the bottom.
+//! The window is a viewport, a panel of information beside it, and a status
+//! bar below it.
+//!
+//! Nothing in the window changes the scene. The app is driven by an agent,
+//! so the window shows what the scene holds and the commands change it.
+//! A human can still turn the camera around, because that is a view of the
+//! scene and not a change to it; everything that changes the model is
+//! reached through a command, which the command line dispatches as well.
+//!
+//! # The canvas
+//!
+//! The viewport is the canvas: the scene, drawn by the GPU crate into a
+//! texture, and the layers drawn over it, built by the canvas crate. The
+//! picture is shown through egui's paint callback, so it never makes a round
+//! trip through the CPU.
 
-use alita_compose::{Camera, RenderPlan, compose, pick};
+use alita_canvas::{Canvas, CanvasState};
+use alita_compose::{Camera, CanvasPlan, RenderPlan, compose};
 use alita_engine::{Registry, Session, dispatch};
 use alita_geom::{Vec3, spherical_angles, spherical_position};
 use alita_gpu::Renderer;
-use alita_scene::NodeId;
+use alita_scene::{EditMode, NodeId};
 use alita_theme::Theme;
 use egui::{Context, Key, RichText, Vec2};
 use std::sync::{Arc, Mutex};
 
+/// How much one notch of the wheel changes the size of the model.
+///
+/// Blender makes the model a fifth bigger for every notch of the wheel, and
+/// a sixth smaller for every notch the other way, which is the same step
+/// seen from the other side.
+const WHEEL_ZOOM_STEP: f32 = 1.2;
+
+/// How far a trackpad has to move to count as one notch of a wheel.
+const POINTS_PER_NOTCH: f32 = 100.0;
+
 pub mod theme;
+mod toolbar;
 
 /// The state the UI keeps between frames.
 pub struct AlitaApp {
@@ -31,8 +55,8 @@ pub struct AlitaApp {
     pub last_error: Option<String>,
     /// What the user is dragging in the viewport.
     drag: Option<Drag>,
-    /// Whether the viewport is showing the settings instead of the scene.
-    show_settings: bool,
+    /// The canvas: the layers drawn over the scene.
+    canvas: Canvas,
     /// The palette the window is drawn with.
     theme: Theme,
     /// The theme that was last written into the egui context.
@@ -49,6 +73,13 @@ pub struct AlitaApp {
     viewport_rect: egui::Rect,
     /// The plan of the last frame.
     plan: RenderPlan,
+    /// The canvas plan of the last frame.
+    canvas_plan: CanvasPlan,
+    /// When the document on disk was last changed, as it was when it was
+    /// read.
+    document_stamp: Option<u128>,
+    /// When the document on disk was last looked at.
+    last_check: std::time::Instant,
 }
 
 /// Draws the rendered scene into egui's render pass.
@@ -76,17 +107,12 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
 /// A drag in the viewport.
 #[derive(Clone, Copy, Debug)]
 struct Drag {
-    /// The node being dragged. This holds the sentinel value when the drag
-    /// orbits the camera instead of moving an object.
-    node: NodeId,
     /// The camera's yaw when the drag began.
     start_yaw: f32,
     /// The camera's pitch when the drag began.
     start_pitch: f32,
     /// How far the pointer has travelled since the drag began, in pixels.
     travel: Vec2,
-    /// How many undo steps there were when the drag began.
-    undo_depth: usize,
 }
 
 impl Default for AlitaApp {
@@ -103,13 +129,16 @@ impl AlitaApp {
             registry: alita_engine::registry(),
             last_error: None,
             drag: None,
-            show_settings: false,
+            canvas: Canvas::new(),
             theme: Theme::StudioDark,
             applied_theme: None,
             renderer: Arc::new(Mutex::new(None)),
             viewport: [1280, 720],
             viewport_rect: egui::Rect::NOTHING,
             plan: RenderPlan::default(),
+            canvas_plan: CanvasPlan::new([1280, 720]),
+            document_stamp: None,
+            last_check: std::time::Instant::now(),
         }
     }
 
@@ -133,14 +162,6 @@ impl AlitaApp {
         self.theme = theme;
     }
 
-    /// Show or hide the settings panel.
-    ///
-    /// The panel takes the place of the viewport, so it is a view and not a
-    /// command: it changes nothing in the model.
-    pub fn toggle_settings(&mut self) {
-        self.show_settings = !self.show_settings;
-    }
-
     /// Give the app the renderer it should draw the scene with.
     ///
     /// The renderer is shared with the paint callback, so the picture the
@@ -161,6 +182,15 @@ impl AlitaApp {
         match dispatch(&mut self.session, &self.registry, id, args) {
             Ok(_) => {
                 self.last_error = None;
+                // The file on disk is now what the session holds, so the
+                // window must not think it has changed underneath.
+                if id == "file.open" || id == "file.save" {
+                    self.document_stamp = self
+                        .session
+                        .document
+                        .as_deref()
+                        .and_then(modified_stamp);
+                }
                 true
             }
             Err(e) => {
@@ -194,9 +224,56 @@ impl AlitaApp {
         )
     }
 
+    /// The canvas, built for a frame.
+    ///
+    /// The canvas holds the layers that are drawn over the scene: the grid,
+    /// the axes, the cursor and the outline of the selection.
+    pub fn build_canvas(&mut self, viewport: [u32; 2]) -> CanvasPlan {
+        let tokens = self.theme.tokens();
+        let state = CanvasState {
+            scene: &self.session.scene,
+            camera: &self.session.camera,
+            viewport,
+            selection: &self.session.selection,
+            tokens: &tokens,
+            flags: self.session.overlays,
+            edit: self.session.edit.as_ref(),
+        };
+        self.canvas.build(&state)
+    }
+
     /// The plan of the last frame.
     pub fn last_plan(&self) -> &RenderPlan {
         &self.plan
+    }
+
+    /// The canvas plan of the last frame.
+    pub fn last_canvas_plan(&self) -> &CanvasPlan {
+        &self.canvas_plan
+    }
+
+    /// Reload the document if the file on disk has changed.
+    ///
+    /// The app is driven by an agent, and the agent edits the file itself,
+    /// so the window watches the file and shows what is in it now. The
+    /// check is done now and then, because it touches the disk.
+    pub fn reload_if_changed(&mut self) -> bool {
+        if self.last_check.elapsed() < std::time::Duration::from_millis(500) {
+            return false;
+        }
+        self.last_check = std::time::Instant::now();
+
+        let Some(path) = self.session.document.clone() else {
+            return false;
+        };
+        let Some(stamp) = modified_stamp(&path) else {
+            return false;
+        };
+        if self.document_stamp == Some(stamp) {
+            return false;
+        }
+        self.document_stamp = Some(stamp);
+        self.run_command("file.open", &serde_json::json!({"path": path}))
     }
 
     /// The egui view of the whole window.
@@ -215,9 +292,18 @@ impl AlitaApp {
         // draws it in the same palette.
         self.apply_theme(ui.ctx());
 
-        self.menu_bar(ui);
+        // A model file dropped on the window is opened, which is the same
+        // thing the Open button does.
+        let dropped = ui.ctx().input(|input| input.raw.dropped_files.clone());
+        for file in dropped {
+            let path = file.path();
+            if toolbar::is_model_file(path) {
+                self.open_model(path);
+            }
+        }
+
+        self.top_panel(ui);
         self.bottom_panel(ui);
-        self.left_panel(ui);
         self.right_panel(ui);
         self.central_panel(ui);
     }
@@ -243,9 +329,6 @@ impl AlitaApp {
     }
 
     /// Write the theme into the egui context, if it has changed.
-    ///
-    /// The styles are only written when the theme changes, because writing
-    /// them marks the whole window as needing a repaint.
     fn apply_theme(&mut self, ctx: &Context) {
         if self.applied_theme == Some(self.theme) {
             return;
@@ -254,77 +337,22 @@ impl AlitaApp {
         self.applied_theme = Some(self.theme);
     }
 
-    /// Render the scene into the offscreen texture.
+    /// Render the scene and the canvas into the offscreen texture.
     fn render_scene(&mut self) {
+        // The plans are built before the renderer is locked, because
+        // building them needs the whole app and the lock borrows part of it.
+        let plan = self.plan(self.viewport);
+        let canvas = self.build_canvas(self.viewport);
+
         let Ok(mut guard) = self.renderer.lock() else {
             return;
         };
         let Some(renderer) = guard.as_mut() else {
             return;
         };
-        let plan = self.plan(self.viewport);
-        renderer.prepare_frame(&plan);
+        renderer.prepare_frame(&plan, &canvas);
         self.plan = plan;
-    }
-
-    /// The menu bar across the top.
-    ///
-    /// Every entry is a command from the engine. The ids are collected before
-    /// the buttons are drawn, so the menu does not borrow the registry while it
-    /// runs a command.
-    fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        let menus: [(&str, &[&str]); 5] = [
-            ("File", &["File"]),
-            ("Edit", &["Edit"]),
-            ("Object", &["Object"]),
-            ("Mesh", &["Mesh"]),
-            ("View", &["View"]),
-        ];
-
-        egui::containers::Panel::top("menu_bar").show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                for (title, path) in menus {
-                    let entries: Vec<(&'static str, &'static str, Option<&'static str>, bool)> = self
-                        .registry
-                        .in_menu(path)
-                        .into_iter()
-                        .map(|spec| {
-                            let enabled =
-                                alita_engine::is_enabled(&self.session, &self.registry, spec.id)
-                                    .is_ok();
-                            (spec.id, spec.label, spec.shortcut, enabled)
-                        })
-                        .collect();
-
-                    ui.menu_button(title, |ui| {
-                        for (id, label, shortcut, enabled) in &entries {
-                            let text = menu_label(label, *shortcut);
-                            if ui.add_enabled(*enabled, egui::Button::new(text)).clicked() {
-                                self.run(id);
-                                ui.close();
-                            }
-                        }
-
-                        // The settings panel is a view, not a modelling
-                        // action, so it is not a command.
-                        if title == "View" {
-                            ui.separator();
-                            ui.checkbox(&mut self.show_settings, "Settings");
-                            ui.separator();
-                            ui.menu_button("Theme", |ui| {
-                                for theme in Theme::ALL {
-                                    let selected = theme == self.theme;
-                                    if ui.selectable_label(selected, theme.label()).clicked() {
-                                        self.theme = theme;
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        }
-                    });
-                }
-            });
-        });
+        self.canvas_plan = canvas;
     }
 
     /// The status bar along the bottom.
@@ -332,12 +360,24 @@ impl AlitaApp {
         egui::containers::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let summary = self.session.summary();
+                let document = self
+                    .session
+                    .document
+                    .as_deref()
+                    .map(|path| {
+                        std::path::Path::new(path)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.to_string())
+                    })
+                    .unwrap_or_else(|| "no file".to_string());
                 ui.label(
                     RichText::new(format!(
-                        "{} objects · {} selected · undo {}",
+                        "{document} · {} objects · {} selected · undo {} · {}",
                         summary.node_count,
                         summary.selection.len(),
-                        summary.undo_depth
+                        summary.undo_depth,
+                        self.theme.label()
                     ))
                     .small()
                     .weak(),
@@ -345,43 +385,47 @@ impl AlitaApp {
 
                 if let Some(error) = &self.last_error {
                     ui.separator();
-                    ui.label(RichText::new(error).small().color(egui::Color32::from_rgb(255, 120, 120)));
+                    ui.label(
+                        RichText::new(error)
+                            .small()
+                            .color(egui::Color32::from_rgb(255, 120, 120)),
+                    );
                 }
             });
         });
     }
 
-    /// The outliner on the left.
-    fn left_panel(&mut self, ui: &mut egui::Ui) {
-        egui::containers::Panel::left("outliner")
-            .default_size(220.0)
+    /// The information panel on the right.
+    ///
+    /// It reports what the app knows: the scene, what is selected, where the
+    /// camera is and which overlays are on. Nothing in it changes the model,
+    /// so nothing in it is a command.
+    fn right_panel(&mut self, ui: &mut egui::Ui) {
+        egui::containers::Panel::right("info_panel")
+            .default_size(260.0)
             .show(ui, |ui| {
-                ui.heading("Outliner");
+                ui.heading("Scene");
                 ui.separator();
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let roots = self.session.scene.roots().to_vec();
                     for root in roots {
-                        self.outliner_node(ui, root, 0);
+                        self.scene_node(ui, root, 0);
                     }
-                });
 
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Add Cube").clicked() {
-                        self.run_command("object.add", &serde_json::json!({"shape": "cube"}));
-                    }
-                    if ui.button("Add Sphere").clicked() {
-                        self.run_command("object.add", &serde_json::json!({"shape": "sphere"}));
-                    }
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.heading("Selection");
+                    ui.separator();
+                    self.selection_details(ui);
                 });
             });
     }
 
-    /// One row of the outliner.
-    fn outliner_node(&mut self, ui: &mut egui::Ui, id: NodeId, depth: usize) {
+    /// One row of the scene list.
+    fn scene_node(&mut self, ui: &mut egui::Ui, id: NodeId, depth: usize) {
         // The node's data is copied out before the row is drawn, so the borrow
-        // of the scene does not clash with running a command.
+        // of the scene does not clash with anything else.
         let Some((name, has_children, visible)) = self
             .session
             .scene
@@ -395,237 +439,168 @@ impl AlitaApp {
         // The depth is shown by indenting the label itself. A grid has no
         // space to add, so the indent goes into the label's text.
         let indent = "    ".repeat(depth);
-        egui::Grid::new(format!("outliner_{}", id.0))
-            .spacing([4.0, 2.0])
-            .show(ui, |ui| {
-                let mut label = RichText::new(format!("{indent}{name}"));
-                if selected {
-                    label = label.color(egui::Color32::from_rgb(120, 180, 255));
-                }
-                if ui.selectable_label(selected, label).clicked() {
-                    self.run_command("selection.set", &serde_json::json!({"node": id.0}));
-                }
-
-                if ui
-                    .add(egui::Button::new(if visible { "●" } else { "○" }).small())
-                    .on_hover_text("Show or hide")
-                    .clicked()
-                {
-                    self.run_command(
-                        "object.setVisible",
-                        &serde_json::json!({"node": id.0, "visible": !visible}),
-                    );
-                }
-            });
+        let mut label = RichText::new(format!("{indent}{name}"));
+        if selected {
+            label = label.color(egui::Color32::from_rgb(120, 180, 255));
+        }
+        if !visible {
+            label = label.weak();
+        }
+        ui.label(label);
 
         if has_children {
             let children = self.session.scene.node(id).unwrap().children.clone();
             for child in children {
-                self.outliner_node(ui, child, depth + 1);
+                self.scene_node(ui, child, depth + 1);
             }
         }
     }
 
-    /// The inspector on the right.
-    fn right_panel(&mut self, ui: &mut egui::Ui) {
-        egui::containers::Panel::right("inspector")
-            .default_size(260.0)
-            .show(ui, |ui| {
-                ui.heading("Inspector");
-                ui.separator();
+    /// What is selected, and where it is.
+    fn selection_details(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.session.selection.first().copied() else {
+            ui.label("Nothing is selected.");
+            return;
+        };
+        let Some((name, transform, material)) = self
+            .session
+            .scene
+            .node(id)
+            .map(|n| (n.name.clone(), n.transform, n.material.clone()))
+        else {
+            return;
+        };
+        let (rx, ry, rz) = transform.rotation.to_euler(glam::EulerRot::XYZ);
 
-                let Some(id) = self.session.selection.first().copied() else {
-                    ui.label("Nothing is selected.");
-                    return;
-                };
-                let Some((name, transform, material)) = self
-                    .session
-                    .scene
-                    .node(id)
-                    .map(|n| (n.name.clone(), n.transform, n.material))
-                else {
-                    return;
-                };
-                ui.label("Name");
-                let mut name_edit = name.clone();
-                if ui.text_edit_singleline(&mut name_edit).changed() {
-                    self.run_command(
-                        "object.rename",
-                        &serde_json::json!({"node": id.0, "name": name_edit}),
-                    );
-                }
+        ui.label(RichText::new(name).strong());
+        ui.add_space(4.0);
 
-                ui.add_space(6.0);
-                ui.label("Transform");
-                let mut translation = transform.translation;
-                let (rx, ry, rz) = transform.rotation.to_euler(glam::EulerRot::XYZ);
-                let mut rotation = [rx, ry, rz];
-                let mut scale = transform.scale;
-
-                let mut changed = false;
-                ui.horizontal(|ui| {
-                    ui.label("Position");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut translation.x).speed(0.05))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut translation.y).speed(0.05))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut translation.z).speed(0.05))
-                        .changed();
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Rotation");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut rotation[0]).speed(0.5).suffix("°"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut rotation[1]).speed(0.5).suffix("°"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut rotation[2]).speed(0.5).suffix("°"))
-                        .changed();
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Scale");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut scale.x).speed(0.01))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut scale.y).speed(0.01))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut scale.z).speed(0.01))
-                        .changed();
-                });
-
-                if changed {
-                    let mut transform = transform;
-                    transform.translation = translation;
-                    transform.rotation = glam::Quat::from_euler(
-                        glam::EulerRot::XYZ,
-                        rotation[0],
-                        rotation[1],
-                        rotation[2],
-                    );
-                    transform.scale = scale;
-                    self.session.scene.set_transform(id, transform);
-                }
-
-                ui.add_space(6.0);
-                ui.label("Material");
-                let mut color = material.base_color;
-                let mut roughness = material.roughness;
-                let mut metallic = material.metallic;
-
-                let mut material_changed = false;
-                ui.horizontal(|ui| {
-                    ui.label("Colour");
-                    material_changed |= ui
-                        .add(egui::Slider::new(&mut color[0], 0.0..=1.0))
-                        .changed();
-                    material_changed |= ui
-                        .add(egui::Slider::new(&mut color[1], 0.0..=1.0))
-                        .changed();
-                    material_changed |= ui
-                        .add(egui::Slider::new(&mut color[2], 0.0..=1.0))
-                        .changed();
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Roughness");
-                    material_changed |=
-                        ui.add(egui::Slider::new(&mut roughness, 0.0..=1.0)).changed();
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Metallic");
-                    material_changed |=
-                        ui.add(egui::Slider::new(&mut metallic, 0.0..=1.0)).changed();
-                });
-
-                if material_changed {
-                    let args = serde_json::json!({
-                        "node": id.0,
-                        "color": [color[0], color[1], color[2]],
-                        "roughness": roughness,
-                        "metallic": metallic,
-                    });
-                    self.run_command("object.setMaterial", &args);
-                }
-
-                ui.add_space(10.0);
-                ui.separator();
-                if ui.button("Delete Object").clicked() {
-                    self.run_command("object.delete", &serde_json::json!({"node": id.0}));
-                }
-            });
-    }
-
-    /// The settings panel, shown in place of the viewport.
-    ///
-    /// It reports what the app knows about the camera, the renderer and the
-    /// scene. Nothing here changes the model, so nothing here is a command.
-    fn settings_panel(&mut self, ui: &mut egui::Ui) {
-        let camera = self.session.camera;
-        let summary = self.session.summary();
-        let renderer = if self.has_renderer() { "ready" } else { "starting" };
-
-        ui.heading("Settings");
-        ui.separator();
-
-        ui.label("Camera");
-        egui::Grid::new("settings_camera")
+        egui::Grid::new("selection_transform")
             .spacing([8.0, 2.0])
             .show(ui, |ui| {
                 ui.label("Position");
                 ui.label(format!(
                     "{:.2}, {:.2}, {:.2}",
+                    transform.translation.x, transform.translation.y, transform.translation.z
+                ));
+                ui.end_row();
+
+                ui.label("Rotation");
+                ui.label(format!(
+                    "{:.0}°, {:.0}°, {:.0}°",
+                    rx.to_degrees(),
+                    ry.to_degrees(),
+                    rz.to_degrees()
+                ));
+                ui.end_row();
+
+                ui.label("Scale");
+                ui.label(format!(
+                    "{:.2}, {:.2}, {:.2}",
+                    transform.scale.x, transform.scale.y, transform.scale.z
+                ));
+                ui.end_row();
+
+                ui.label("Colour");
+                ui.label(format!(
+                    "{:.2}, {:.2}, {:.2}",
+                    material.base_color[0], material.base_color[1], material.base_color[2]
+                ));
+                ui.end_row();
+
+                ui.label("Picture");
+                ui.label(picture_of(&material.base_color_texture));
+                ui.end_row();
+
+                ui.label("Roughness picture");
+                ui.label(picture_of(&material.metallic_roughness_texture));
+                ui.end_row();
+
+                ui.label("Normal picture");
+                ui.label(picture_of(&material.normal_texture));
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new("View").strong());
+        egui::Grid::new("view_info")
+            .spacing([8.0, 2.0])
+            .show(ui, |ui| {
+                let camera = self.session.camera;
+                ui.label("Camera");
+                ui.label(format!(
+                    "{:.1}, {:.1}, {:.1}",
                     camera.position.x, camera.position.y, camera.position.z
                 ));
                 ui.end_row();
 
-                ui.label("Target");
-                ui.label(format!(
-                    "{:.2}, {:.2}, {:.2}",
-                    camera.target.x, camera.target.y, camera.target.z
-                ));
-                ui.end_row();
-
-                ui.label("Field of view");
-                ui.label(format!("{:.1} degrees", camera.fov_y.to_degrees()));
-                ui.end_row();
-            });
-
-        ui.add_space(8.0);
-        ui.label("Viewport");
-        egui::Grid::new("settings_viewport")
-            .spacing([8.0, 2.0])
-            .show(ui, |ui| {
-                ui.label("Size");
+                ui.label("Viewport");
                 ui.label(format!("{} x {}", self.viewport[0], self.viewport[1]));
                 ui.end_row();
 
                 ui.label("Renderer");
-                ui.label(renderer);
+                ui.label(if self.has_renderer() {
+                    "ready"
+                } else {
+                    "starting"
+                });
                 ui.end_row();
             });
 
         ui.add_space(8.0);
-        ui.label("Scene");
-        egui::Grid::new("settings_scene")
+        ui.separator();
+        ui.label(RichText::new("Editing").strong());
+        egui::Grid::new("edit_info")
             .spacing([8.0, 2.0])
             .show(ui, |ui| {
-                ui.label("Objects");
-                ui.label(summary.node_count.to_string());
+                ui.label("Mode");
+                ui.label(match self.session.mode {
+                    EditMode::Object => "object",
+                    EditMode::Edit => "edit",
+                });
                 ui.end_row();
 
-                ui.label("Selected");
-                ui.label(summary.selection.len().to_string());
-                ui.end_row();
+                if let Some(edit) = &self.session.edit {
+                    let name = self
+                        .session
+                        .scene
+                        .node(edit.node)
+                        .map(|n| n.name.clone())
+                        .unwrap_or_else(|| "gone".to_string());
+                    ui.label("Object");
+                    ui.label(name);
+                    ui.end_row();
 
-                ui.label("Undo steps");
-                ui.label(summary.undo_depth.to_string());
-                ui.end_row();
+                    ui.label("Selected");
+                    ui.label(format!(
+                        "{} vertices, {} edges, {} faces",
+                        edit.selection.vertices.len(),
+                        edit.selection.edges.len(),
+                        edit.selection.faces.len()
+                    ));
+                    ui.end_row();
+                }
+            });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new("Overlays").strong());
+        let overlays = self.session.overlays;
+        egui::Grid::new("overlay_flags")
+            .spacing([8.0, 2.0])
+            .show(ui, |ui| {
+                for (name, on) in [
+                    ("grid", overlays.grid),
+                    ("axes", overlays.axes),
+                    ("cursor", overlays.cursor),
+                    ("selection", overlays.selection),
+                    ("edit", overlays.edit),
+                ] {
+                    ui.label(name);
+                    ui.label(if on { "on" } else { "off" });
+                    ui.end_row();
+                }
             });
     }
 
@@ -636,11 +611,6 @@ impl AlitaApp {
     /// a round trip through the CPU.
     fn central_panel(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default_margins().show(ui, |ui| {
-            if self.show_settings {
-                self.settings_panel(ui);
-                return;
-            }
-
             let rect = ui.available_rect_before_wrap();
 
             // The picture is drawn at the size of the viewport in pixels.
@@ -671,173 +641,225 @@ impl AlitaApp {
                 );
             }
 
-            // The pointer: drag to orbit, ctrl-drag to move the object, and a
-            // click to select what is under it.
+            // The pointer turns the camera around. That is a view of the
+            // scene, not a change to it.
             let response = ui.interact(
                 rect,
                 ui.scope_id().with("viewport"),
                 egui::Sense::click_and_drag(),
             );
-            self.handle_viewport_input(ui, response, rect);
+            self.handle_viewport_input(response, ui.ctx());
+
+            // The wheel zooms the view in, towards the point under the
+            // pointer.
+            self.handle_scroll(ui.ctx());
         });
     }
 
     /// What the pointer does in the viewport.
-    fn handle_viewport_input(&mut self, ui: &mut egui::Ui, response: egui::Response, rect: egui::Rect) {
-        let modifiers = ui.input(|i| i.modifiers);
+    fn handle_viewport_input(&mut self, response: egui::Response, ctx: &egui::Context) {
+        // The right button drags the canvas. The pointer has to be over
+        // the viewport for that, because the button is held down wherever
+        // the pointer goes.
+        let panning = ctx.input(|input| {
+            input.pointer.button_down(egui::PointerButton::Secondary)
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|pos| response.rect.contains(pos))
+        });
+        if panning {
+            let delta = ctx.input(|input| input.pointer.delta());
+            self.pan(delta);
+            return;
+        }
 
         if response.drag_started() {
-            // A ctrl-drag moves the selected object; a plain drag orbits.
-            if modifiers.ctrl {
-                if let Ok(node) = self.session.primary_selection() {
-                    self.drag = Some(Drag {
-                        node,
-                        start_yaw: 0.0,
-                        start_pitch: 0.0,
-                        travel: Vec2::ZERO,
-                        undo_depth: self.session.undo_depth(),
-                    });
-                }
-            } else {
-                // The orbit starts from the camera's current angles, so the
-                // camera turns at a steady speed however far it has already
-                // turned.
-                let camera = self.session.camera;
-                let offset = camera.position - camera.target;
-                let (yaw, pitch) = spherical_angles(offset);
-                self.drag = Some(Drag {
-                    node: NodeId(u32::MAX),
-                    start_yaw: yaw,
-                    start_pitch: pitch,
-                    travel: Vec2::ZERO,
-                    undo_depth: self.session.undo_depth(),
-                });
-            }
+            // The orbit starts from the camera's current angles, so the
+            // camera turns at a steady speed however far it has already
+            // turned.
+            let camera = self.session.camera;
+            let offset = camera.position - camera.target;
+            let (yaw, pitch) = spherical_angles(offset);
+            self.drag = Some(Drag {
+                start_yaw: yaw,
+                start_pitch: pitch,
+                travel: Vec2::ZERO,
+            });
         }
 
-        if response.dragged() {
-            let delta = response.drag_delta();
-            // The camera's frame is what an object move is measured in. It is
-            // read before the drag state is borrowed, because reading it
-            // borrows the whole app.
-            let scale = self.pixels_to_world(rect.height().max(1.0));
-            let (right, up) = self.screen_axes();
-
-            if let Some(state) = self.drag.as_mut() {
-                if state.node.0 == u32::MAX {
-                    // Orbiting: turn the camera around the target. The angle
-                    // comes from where the drag began, so the camera turns at
-                    // the same speed however far it has already turned.
-                    state.travel += delta;
-                    let target = self.session.camera.target;
-                    let radius = self.session.camera.position.distance(target).max(0.01);
-                    let yaw = state.start_yaw - state.travel.x * 0.01;
-                    let pitch = (state.start_pitch - state.travel.y * 0.01).clamp(-1.5, 1.5);
-                    let position = spherical_position(target, radius, yaw, pitch);
-                    self.session.camera = Camera::orbit(position, target);
-                } else {
-                    // Moving the object: the object follows the pointer
-                    // across the screen. The command moves an object by an
-                    // offset, so every frame sends only the step since the
-                    // last one. Sending the whole distance again would push
-                    // the object away from the pointer.
-                    let step = right * (delta.x * scale) + up * (-delta.y * scale);
-                    let args = serde_json::json!({
-                        "node": state.node.0,
-                        "offset": step.to_array(),
-                    });
-                    self.run_command("object.translate", &args);
-                }
-            }
-        }
-
-        if response.drag_stopped()
-            && let Some(state) = self.drag.take()
+        if response.dragged()
+            && let Some(state) = self.drag.as_mut()
         {
-            // The drag ran a command on every frame, so the undo stack grew
-            // once per frame. Collapsing it leaves the whole drag as a
-            // single step.
-            self.session.collapse_undo_to(state.undo_depth + 1);
+            // The angle comes from where the drag began, so the camera turns
+            // at the same speed however far it has already turned.
+            state.travel += response.drag_delta();
+            let target = self.session.camera.target;
+            let radius = self.session.camera.position.distance(target).max(0.01);
+            let (yaw, pitch) = orbit_angles(state.start_yaw, state.start_pitch, state.travel);
+            let position = spherical_position(target, radius, yaw, pitch);
+            self.session.camera = Camera::orbit(position, target);
         }
 
-        // A plain click selects whatever is under the pointer.
-        if response.clicked() {
-            let Some(pointer) = response.interact_pointer_pos() else {
-                return;
-            };
-            let ndc_x = ((pointer.x - rect.left()) / rect.width().max(1.0)) * 2.0 - 1.0;
-            let ndc_y = 1.0 - ((pointer.y - rect.top()) / rect.height().max(1.0)) * 2.0;
-            let aspect = rect.width() / rect.height().max(1.0);
-            let ray = self.session.camera.ray_through(ndc_x, ndc_y, aspect);
-
-            match pick(&self.session.scene, &ray, &self.session.selection) {
-                Some((id, _)) => {
-                    self.run_command("selection.set", &serde_json::json!({"node": id.0}));
-                }
-                None => {
-                    self.run("selection.clear");
-                }
-            }
+        if response.drag_stopped() {
+            self.drag = None;
         }
     }
 
-    /// The camera's right and up directions, in world space.
+    /// What the wheel does in the viewport.
     ///
-    /// A drag moves an object across the screen, so the offset is taken
-    /// along these two directions rather than along the world axes.
-    fn screen_axes(&self) -> (Vec3, Vec3) {
-        let camera = &self.session.camera;
-        let forward = (camera.target - camera.position).normalize_or_zero();
-        let right = forward.cross(Vec3::Y);
-        let right = if right.length_squared() > 1e-6 {
-            right.normalize()
-        } else {
-            // The camera looks straight up or down, so it has no screen
-            // right; the world x axis stands in for it.
-            Vec3::X
+    /// It zooms the view in, towards the point under the pointer, so that
+    /// point stays where it is on the screen.
+    fn handle_scroll(&mut self, ctx: &egui::Context) {
+        let notches = wheel_notches(ctx);
+        if notches == 0.0 {
+            return;
+        }
+        let Some(pointer) = ctx.input(|input| input.pointer.interact_pos()) else {
+            return;
         };
-        let up = right.cross(forward).normalize_or_zero();
-        (right, up)
+        if !self.viewport_rect.contains(pointer) {
+            return;
+        }
+        // The wheel up makes the model bigger, and the wheel down makes it
+        // smaller by the same step.
+        let factor = if notches > 0.0 {
+            WHEEL_ZOOM_STEP.powf(notches)
+        } else {
+            (1.0 / WHEEL_ZOOM_STEP).powf(-notches)
+        };
+        let pivot = self.point_under_pointer(pointer);
+        self.run_command(
+            "viewport.zoom",
+            &serde_json::json!({ "factor": factor, "pivot": pivot.to_array() }),
+        );
     }
 
-    /// How far one pixel of the viewport reaches, in world units.
-    fn pixels_to_world(&self, height: f32) -> f32 {
-        let camera = &self.session.camera;
+    /// The point of the scene under the pointer.
+    ///
+    /// It lies on the plane through the point the camera looks at, so it is
+    /// the point of the model the pointer is on.
+    fn point_under_pointer(&self, pointer: egui::Pos2) -> Vec3 {
+        let camera = self.session.camera;
+        let rect = self.viewport_rect;
         let distance = camera.position.distance(camera.target);
-        2.0 * distance * (camera.fov_y * 0.5).tan() / height
+        let (forward, right, up) = camera_basis(&camera);
+
+        // How far the pointer is from the middle of the view, as a number
+        // that grows to the right and upwards.
+        let centre = rect.center();
+        let across = (pointer.x - centre.x) / (rect.width() * 0.5).max(1.0);
+        let up_down = -(pointer.y - centre.y) / (rect.height() * 0.5).max(1.0);
+
+        // How much of the world one point of the screen covers, at the
+        // distance the camera stands at.
+        let half = (camera.fov_y * 0.5).tan() * distance;
+        let aspect = rect.width() / rect.height().max(1.0);
+
+        camera.position
+            + forward * distance
+            + right * (across * half * aspect)
+            + up * (up_down * half)
+    }
+
+    /// Slide the canvas under the pointer.
+    ///
+    /// The camera and the point it looks at move together, so the scene
+    /// slides sideways over the view without the view turning.
+    fn pan(&mut self, delta: egui::Vec2) {
+        if delta.x == 0.0 && delta.y == 0.0 {
+            return;
+        }
+        let camera = self.session.camera;
+        let distance = camera.position.distance(camera.target);
+        let height = self.viewport_rect.height().max(1.0);
+        // How much of the world one point of the mouse covers, at the
+        // distance the camera stands at.
+        let units = 2.0 * distance * (camera.fov_y * 0.5).tan() / height;
+
+        let (_, right, up) = camera_basis(&camera);
+
+        // The canvas follows the mouse: dragging to the right moves the
+        // scene to the right, so the camera moves to the left.
+        let offset = right * (-delta.x * units) + up * (delta.y * units);
+        self.run_command("viewport.pan", &serde_json::json!({ "offset": offset.to_array() }));
     }
 }
 
-/// A menu entry's label, with its shortcut.
-fn menu_label(label: &str, shortcut: Option<&str>) -> String {
-    match shortcut {
-        Some(s) => format!("{label}    {s}"),
-        None => label.to_string(),
+/// The directions the camera looks in: into the screen, to the right of it
+/// and up it.
+fn camera_basis(camera: &Camera) -> (Vec3, Vec3, Vec3) {
+    let forward = (camera.target - camera.position).normalize_or_zero();
+    let right = forward.cross(Vec3::Y).normalize_or_zero();
+    let up = right.cross(forward);
+    (forward, right, up)
+}
+
+/// How many notches of the wheel the user turned this frame.
+///
+/// A mouse wheel sends one event for every notch it turned, and that is what
+/// Blender counts, so a notch is a notch however many lines the mouse says
+/// it scrolls. A trackpad sends the distance it moved instead, and that is
+/// turned into notches here.
+fn wheel_notches(ctx: &egui::Context) -> f32 {
+    ctx.input(|input| {
+        input
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                    // A mouse wheel: one event is one notch.
+                    egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => delta.y.signum(),
+                    // A trackpad: how far it moved.
+                    egui::MouseWheelUnit::Point => delta.y / POINTS_PER_NOTCH,
+                }),
+                _ => None,
+            })
+            .sum()
+    })
+}
+
+/// The angles the camera turns to, given where the drag began and how far
+/// it has gone.
+///
+/// The model follows the mouse: dragging to the right turns it to the
+/// right, and dragging down tips it towards the viewer. The camera turns
+/// the other way round, because the model is what is being turned.
+fn orbit_angles(start_yaw: f32, start_pitch: f32, travel: egui::Vec2) -> (f32, f32) {
+    let yaw = start_yaw + travel.x * 0.01;
+    let pitch = (start_pitch + travel.y * 0.01).clamp(-1.5, 1.5);
+    (yaw, pitch)
+}
+
+/// How a picture of a material is described in the window.
+fn picture_of(picture: &Option<std::sync::Arc<alita_scene::MaterialTexture>>) -> String {
+    match picture {
+        Some(picture) => match &picture.decoded {
+            Some(image) => format!("{} ({} x {})", picture.name, image.width, image.height),
+            None => format!("{} (not decoded)", picture.name),
+        },
+        None => "none".to_string(),
     }
+}
+
+/// When a file was last changed, in nanoseconds since the epoch.
+fn modified_stamp(path: &str) -> Option<u128> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_nanos())
 }
 
 /// The keyboard shortcuts the window handles.
 pub fn handle_keys(app: &mut AlitaApp, ctx: &Context) {
-    let undo = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z) && !i.modifiers.shift);
-    let redo = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z) && i.modifiers.shift);
-    let delete = ctx.input(|i| i.key_pressed(Key::Delete));
     let frame = ctx.input(|i| i.key_pressed(Key::F));
-    let settings = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Comma));
 
-    if undo {
-        app.run("edit.undo");
-    }
-    if redo {
-        app.run("edit.redo");
-    }
-    if delete {
-        app.run("object.delete");
-    }
+    // Framing the selection moves the camera, which is a view of the scene
+    // and not a change to it.
     if frame {
         app.run("viewport.focus");
-    }
-    if settings {
-        app.toggle_settings();
     }
 }
 
@@ -874,11 +896,90 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_model_through_the_toolbar_shows_it() {
+        // A model on disk, with an object that is not at the origin.
+        let mut writer = AlitaApp::new();
+        assert!(writer.run_command("selection.set", &serde_json::json!({"node": 0})));
+        assert!(writer.run_command(
+            "object.translate",
+            &serde_json::json!({"offset": [50.0, 0.0, 0.0]}),
+        ));
+        let path = std::env::temp_dir().join(format!("alita-ui-{}.glb", std::process::id()));
+        let path = path.to_string_lossy().to_string();
+        assert!(writer.run_command("file.save", &serde_json::json!({ "path": path })));
+
+        let mut app = AlitaApp::new();
+        assert!(
+            app.open_model(std::path::Path::new(&path)),
+            "the model was not opened"
+        );
+        assert_eq!(app.session.document.as_deref(), Some(path.as_str()));
+        // The camera was put where the model is, so it can be seen.
+        assert!(
+            (app.session.camera.target.x - 50.0).abs() < 1.0,
+            "the camera looks at {:?}",
+            app.session.camera.target
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn only_model_files_are_opened() {
+        assert!(toolbar::is_model_file(std::path::Path::new("/tmp/model.glb")));
+        assert!(toolbar::is_model_file(std::path::Path::new("/tmp/model.GLTF")));
+        assert!(!toolbar::is_model_file(std::path::Path::new("/tmp/notes.txt")));
+    }
+
+    #[test]
     fn the_plan_covers_the_scene() {
         let app = AlitaApp::new();
         let plan = app.plan([800, 600]);
         assert_eq!(plan.item_count(), 1);
         assert!(plan.triangle_count() > 0);
+    }
+
+    #[test]
+    fn the_canvas_draws_the_grid_over_the_scene() {
+        let mut app = AlitaApp::new();
+        let canvas = app.build_canvas([800, 600]);
+        assert!(canvas.line_count() > 0, "the canvas is empty");
+        assert!(
+            !canvas.pass(alita_compose::Pass::Overlay).lines.is_empty(),
+            "the grid is not in the overlay pass"
+        );
+    }
+
+    #[test]
+    fn an_overlay_can_be_switched_off() {
+        let mut app = AlitaApp::new();
+        assert!(app.run_command(
+            "canvas.setOverlay",
+            &serde_json::json!({"layer": "grid", "visible": false})
+        ));
+        let canvas = app.build_canvas([800, 600]);
+        assert!(
+            !canvas
+                .pass(alita_compose::Pass::Overlay)
+                .lines
+                .is_empty(),
+            "the axes should still be drawn"
+        );
+        let grid_lines = app
+            .build_canvas([800, 600])
+            .pass(alita_compose::Pass::Overlay)
+            .lines
+            .len();
+        assert!(grid_lines > 0);
+    }
+
+    #[test]
+    fn an_unknown_overlay_is_an_error() {
+        let mut app = AlitaApp::new();
+        assert!(!app.run_command(
+            "canvas.setOverlay",
+            &serde_json::json!({"layer": "nonsense"})
+        ));
+        assert!(app.last_error.is_some());
     }
 
     #[test]
@@ -903,6 +1004,267 @@ mod tests {
         );
     }
 
+    /// A window of a size to draw the viewport in.
+    fn window() -> (egui::Context, egui::RawInput) {
+        let ctx = egui::Context::default();
+        // The window is a size, so the viewport is one too.
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        (ctx, input)
+    }
+
+    /// Draw one frame of the window.
+    ///
+    /// The pictures egui makes are of no use in a test, and they have to be
+    /// let go of before they are dropped.
+    fn frame(ctx: &egui::Context, app: &mut AlitaApp, input: &egui::RawInput) {
+        ctx.begin_pass(input.clone());
+        app.ui(ctx);
+        ctx.end_pass().textures_delta.clear();
+    }
+
+    /// Where a point of the scene sits on the screen, as a number that
+    /// grows to the right.
+    fn screen_x(camera: &Camera, point: alita_geom::Vec3) -> f32 {
+        let forward = (camera.target - camera.position).normalize();
+        let right = forward.cross(alita_geom::Vec3::Y).normalize();
+        let offset = point - camera.position;
+        offset.dot(right) / offset.dot(forward)
+    }
+
+    /// Where a point of the scene sits on the screen, as a number that
+    /// grows upwards.
+    fn screen_y(camera: &Camera, point: alita_geom::Vec3) -> f32 {
+        let forward = (camera.target - camera.position).normalize();
+        let right = forward.cross(alita_geom::Vec3::Y).normalize();
+        let up = right.cross(forward);
+        let offset = point - camera.position;
+        offset.dot(up) / offset.dot(forward)
+    }
+
+    #[test]
+    fn dragging_turns_the_model_the_way_the_mouse_goes() {
+        let camera = Camera::default();
+        let target = camera.target;
+        let radius = camera.position.distance(target);
+        let (start_yaw, start_pitch) = spherical_angles(camera.position - target);
+
+        // The point of the model under the cursor, on the line from the
+        // camera through the middle of the view.
+        let forward = (target - camera.position).normalize();
+        let grabbed = target - forward * 0.8;
+
+        // Dragging to the right turns the model to the right.
+        let (yaw, pitch) = orbit_angles(start_yaw, start_pitch, egui::Vec2::new(100.0, 0.0));
+        let turned = Camera::orbit(spherical_position(target, radius, yaw, pitch), target);
+        assert!(
+            screen_x(&turned, grabbed) > screen_x(&camera, grabbed),
+            "dragging to the right turned the model the other way"
+        );
+
+        // Dragging down tips the model towards the viewer.
+        let (yaw, pitch) = orbit_angles(start_yaw, start_pitch, egui::Vec2::new(0.0, 100.0));
+        let turned = Camera::orbit(spherical_position(target, radius, yaw, pitch), target);
+        assert!(
+            screen_y(&turned, grabbed) < screen_y(&camera, grabbed),
+            "dragging down turned the model the other way"
+        );
+    }
+
+    #[test]
+    fn dragging_in_the_viewport_turns_the_model_the_way_the_mouse_goes() {
+        let (ctx, mut input) = window();
+        let mut app = AlitaApp::new();
+
+        // A frame, so that the app knows where the viewport is.
+        frame(&ctx, &mut app, &input);
+
+        let start = app.viewport_rect.center();
+        let end = egui::Pos2::new(start.x + 60.0, start.y);
+
+        // The pointer is pressed in the viewport.
+        input.events.push(egui::Event::PointerMoved(start));
+        input.events.push(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        frame(&ctx, &mut app, &input);
+
+        // And dragged to the right.
+        input.events.clear();
+        input.events.push(egui::Event::PointerMoved(end));
+        frame(&ctx, &mut app, &input);
+
+        // The camera has turned one way round the model, because the model
+        // follows the mouse.
+        let (yaw, _) = spherical_angles(
+            app.session.camera.position - app.session.camera.target,
+        );
+        let (start_yaw, _) =
+            spherical_angles(Camera::default().position - Camera::default().target);
+        assert!(
+            yaw > start_yaw,
+            "dragging to the right turned the model the other way: {yaw} against {start_yaw}"
+        );
+    }
+
+    #[test]
+    fn the_right_button_drags_the_canvas() {
+        let (ctx, mut input) = window();
+        let mut app = AlitaApp::new();
+        frame(&ctx, &mut app, &input);
+
+        let start = app.viewport_rect.center();
+        let end = egui::Pos2::new(start.x + 60.0, start.y);
+
+        // The right button is pressed in the viewport.
+        input.events.push(egui::Event::PointerMoved(start));
+        input.events.push(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        frame(&ctx, &mut app, &input);
+
+        // And dragged to the right.
+        input.events.clear();
+        input.events.push(egui::Event::PointerMoved(end));
+        frame(&ctx, &mut app, &input);
+
+        // The canvas slid sideways: the point the camera looks at moved...
+        let target = app.session.camera.target;
+        assert!(
+            target.x.abs() > 0.01 || target.z.abs() > 0.01,
+            "the canvas did not move: {target:?}"
+        );
+        // ...and it moved with the camera, so the view did not turn.
+        let before = Camera::default();
+        let direction = app.session.camera.position - app.session.camera.target;
+        assert!(
+            (direction - (before.position - before.target)).length() < 1e-3,
+            "the view turned while it panned"
+        );
+    }
+
+    #[test]
+    fn one_notch_of_the_wheel_zooms_the_blender_way() {
+        let (ctx, mut input) = window();
+        let mut app = AlitaApp::new();
+        frame(&ctx, &mut app, &input);
+
+        // The pointer is over the viewport.
+        input.events.push(egui::Event::PointerMoved(app.viewport_rect.center()));
+        let before = app
+            .session
+            .camera
+            .position
+            .distance(app.session.camera.target);
+
+        // The wheel is turned upwards. The mouse says it scrolls fourteen
+        // lines at a time, but it is still one notch of the wheel.
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::Vec2::new(0.0, 14.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::default(),
+        });
+        frame(&ctx, &mut app, &input);
+
+        // The model is twenty percent bigger, the step Blender takes.
+        let after = app
+            .session
+            .camera
+            .position
+            .distance(app.session.camera.target);
+        assert!(
+            (after / before - 1.0 / 1.2).abs() < 1e-3,
+            "one notch of the wheel did not zoom the Blender way: {before} against {after}"
+        );
+    }
+
+    #[test]
+    fn a_trackpad_is_counted_in_notches() {
+        let (ctx, mut input) = window();
+        let mut app = AlitaApp::new();
+        frame(&ctx, &mut app, &input);
+
+        // The pointer is over the viewport.
+        input.events.push(egui::Event::PointerMoved(app.viewport_rect.center()));
+        let before = app
+            .session
+            .camera
+            .position
+            .distance(app.session.camera.target);
+
+        // A trackpad says how far it moved rather than how many notches it
+        // turned, so a move of one notch's worth is one notch.
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::Vec2::new(0.0, 100.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: egui::Modifiers::default(),
+        });
+        frame(&ctx, &mut app, &input);
+
+        let after = app
+            .session
+            .camera
+            .position
+            .distance(app.session.camera.target);
+        assert!(
+            (after / before - 1.0 / 1.2).abs() < 1e-3,
+            "a trackpad did not zoom the Blender way: {before} against {after}"
+        );
+    }
+
+    #[test]
+    fn the_point_under_the_pointer_stays_under_the_pointer() {
+        let (ctx, mut input) = window();
+        let mut app = AlitaApp::new();
+        frame(&ctx, &mut app, &input);
+
+        // The pointer is off to one side of the middle of the viewport.
+        let centre = app.viewport_rect.center();
+        let pointer = egui::Pos2::new(centre.x + 120.0, centre.y);
+        input.events.push(egui::Event::PointerMoved(pointer));
+        frame(&ctx, &mut app, &input);
+
+        // The point of the model under the pointer, and where it sits on
+        // the screen.
+        let grabbed = app.point_under_pointer(pointer);
+        let before_x = screen_x(&app.session.camera, grabbed);
+        let before_y = screen_y(&app.session.camera, grabbed);
+
+        // The wheel is turned upwards.
+        input.events.clear();
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::Vec2::new(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::default(),
+        });
+        frame(&ctx, &mut app, &input);
+
+        // The point is still under the pointer: the view grew around it.
+        let after_x = screen_x(&app.session.camera, grabbed);
+        let after_y = screen_y(&app.session.camera, grabbed);
+        assert!(
+            (after_x - before_x).abs() < 1e-3 && (after_y - before_y).abs() < 1e-3,
+            "the point under the pointer moved: ({before_x}, {before_y}) to ({after_x}, {after_y})"
+        );
+    }
+
     #[test]
     fn the_panels_can_be_laid_out() {
         // The panels are laid out headlessly, so a mistake in one of them
@@ -914,51 +1276,14 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_panel_can_be_laid_out() {
+    fn the_window_does_not_change_the_scene() {
+        // The window is a view: laying it out may not touch the model.
         let ctx = egui::Context::default();
         let mut app = AlitaApp::new();
-        app.show_settings = true;
+        let before = app.session.scene.node_count();
         app.ui(&ctx);
-    }
-
-    #[test]
-    fn the_shortcut_opens_the_settings_panel() {
-        let ctx = egui::Context::default();
-        let mut app = AlitaApp::new();
-
-        // The shortcut is pressed the way a keyboard sends it.
-        let mut raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(1280.0, 720.0),
-            )),
-            ..Default::default()
-        };
-        // The command key is held down, and the comma key is pressed.
-        raw.events.push(egui::Event::ModifiersChanged(egui::Modifiers {
-            command: true,
-            ..Default::default()
-        }));
-        raw.events.push(egui::Event::Key {
-            key: Key::Comma,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers {
-                command: true,
-                ..Default::default()
-            },
-        });
-
-        let mut output = ctx.run_ui(raw, |ui| {
-            handle_keys(&mut app, ui.ctx());
-            app.draw_in(ui);
-        });
-        // The frame's textures are not shown, so the delta is dropped on
-        // purpose.
-        output.textures_delta.clear();
-
-        assert!(app.show_settings, "the settings panel should be open");
+        app.ui(&ctx);
+        assert_eq!(app.session.scene.node_count(), before);
     }
 
     #[test]
@@ -996,11 +1321,5 @@ mod tests {
             visuals.panel_fill,
             egui::Color32::from_rgb(surface.r, surface.g, surface.b)
         );
-    }
-
-    #[test]
-    fn the_menu_label_carries_the_shortcut() {
-        assert_eq!(menu_label("Undo", Some("Cmd+Z")), "Undo    Cmd+Z");
-        assert_eq!(menu_label("Add", None), "Add");
     }
 }

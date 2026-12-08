@@ -14,6 +14,7 @@ alita-geom = { workspace = true }
 alita-scene = { workspace = true }
 alita-engine = { workspace = true }
 alita-compose = { workspace = true }
+alita-canvas = { workspace = true }
 alita-gpu = { workspace = true }
 egui = { workspace = true }
 serde_json = { workspace = true }
@@ -22,3 +23,4 @@ egui-wgpu = { workspace = true }
 wgpu = { workspace = true }
 glam = { workspace = true }
 log = { workspace = true }
+rfd = { workspace = true }

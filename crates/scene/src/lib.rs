@@ -10,6 +10,10 @@
 use alita_geom::{Aabb, Transform, Vec3};
 use alita_mesh::Mesh;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub mod edit;
+pub use edit::{EditMode, EditState, ElementSelection};
 
 /// Identifies a node in a scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -23,7 +27,7 @@ impl NodeId {
 }
 
 /// How a surface is shaded.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Material {
     /// The base colour, in linear RGB.
     pub base_color: [f32; 3],
@@ -31,6 +35,25 @@ pub struct Material {
     pub roughness: f32,
     /// How metallic the surface is, from 0 (dielectric) to 1 (metal).
     pub metallic: f32,
+    /// A picture for the colour of the surface.
+    ///
+    /// The renderer draws it. The picture is kept as the file holds it, so
+    /// that saving writes it back, and it is kept decoded as well, so that
+    /// the renderer does not have to decode it on every frame.
+    pub base_color_texture: Option<Arc<MaterialTexture>>,
+    /// A picture for the roughness and the metallicness of the surface.
+    ///
+    /// The format packs them into one picture: the green channel is the
+    /// roughness, the blue channel is the metallicness, and the red channel
+    /// holds the occlusion.
+    pub metallic_roughness_texture: Option<Arc<MaterialTexture>>,
+    /// A picture for the normal of the surface.
+    ///
+    /// The picture says which way the surface faces at every point of it,
+    /// in the frame of the surface itself.
+    pub normal_texture: Option<Arc<MaterialTexture>>,
+    /// How much the picture of the normal changes the surface.
+    pub normal_scale: f32,
 }
 
 impl Default for Material {
@@ -39,8 +62,76 @@ impl Default for Material {
             base_color: [0.8, 0.8, 0.82],
             roughness: 0.6,
             metallic: 0.0,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
         }
     }
+}
+
+/// A picture that goes with a material.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaterialTexture {
+    /// The name of the picture.
+    pub name: String,
+    /// What kind of picture it is, such as "image/png".
+    pub mime: String,
+    /// The picture itself, as the file holds it, so saving writes it back.
+    pub data: Arc<Vec<u8>>,
+    /// The picture decoded, so that the renderer can sample it.
+    ///
+    /// It is missing when the picture could not be decoded, and then the
+    /// material is drawn in its plain colour.
+    pub decoded: Option<Arc<DecodedImage>>,
+    /// How the picture is sampled.
+    pub sampler: Sampler,
+}
+
+/// A picture that has been decoded, so that it can be sampled.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DecodedImage {
+    /// The width of the picture, in pixels.
+    pub width: u32,
+    /// The height of the picture, in pixels.
+    pub height: u32,
+    /// The pixels: four bytes each, red, green, blue and alpha.
+    pub pixels: Arc<Vec<u8>>,
+}
+
+/// What happens where a picture runs out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Wrap {
+    /// The picture is repeated.
+    #[default]
+    Repeat,
+    /// The edge of the picture is held.
+    Clamp,
+    /// The picture is repeated, and mirrored each time.
+    MirroredRepeat,
+}
+
+/// How a picture is made bigger or smaller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Filter {
+    /// The nearest pixel is used.
+    Nearest,
+    /// The pixels around it are blended.
+    #[default]
+    Linear,
+}
+
+/// How a picture is sampled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sampler {
+    /// What happens at the edge of the picture, along the first axis.
+    pub wrap_s: Wrap,
+    /// What happens at the edge of the picture, along the second axis.
+    pub wrap_t: Wrap,
+    /// How the picture is made bigger.
+    pub mag_filter: Filter,
+    /// How the picture is made smaller.
+    pub min_filter: Filter,
 }
 
 /// One object in the scene.
@@ -369,6 +460,10 @@ pub fn sample_scene() -> Scene {
             base_color: [0.25, 0.26, 0.28],
             roughness: 0.9,
             metallic: 0.0,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
         };
     }
 
@@ -380,6 +475,10 @@ pub fn sample_scene() -> Scene {
             base_color: [0.85, 0.35, 0.3],
             roughness: 0.45,
             metallic: 0.0,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
         };
     }
 
@@ -391,6 +490,10 @@ pub fn sample_scene() -> Scene {
             base_color: [0.3, 0.55, 0.85],
             roughness: 0.3,
             metallic: 0.1,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
         };
     }
 

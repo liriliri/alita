@@ -11,10 +11,10 @@
 
 use std::collections::HashMap;
 
-use alita_compose::Camera;
+use alita_compose::{Camera, OverlayFlags};
 use alita_geom::{Transform, Vec3};
 use alita_mesh::Mesh;
-use alita_scene::{Material, NodeId, Scene};
+use alita_scene::{EditMode, EditState, Material, NodeId, Scene};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -33,6 +33,13 @@ pub enum EngineError {
     /// The command needs a mesh on the node and it has none.
     #[error("the node has no mesh to work on")]
     NoMesh,
+    /// The command needs an overlay and the name does not name one.
+    #[error("no overlay with the name '{0}'")]
+    UnknownOverlay(String),
+    /// The command works on the elements of an object and the session is not
+    /// in edit mode.
+    #[error("the session is not in edit mode")]
+    NotInEditMode,
     /// A parameter was missing or of the wrong type.
     #[error("bad parameter '{name}': {reason}")]
     BadParameter {
@@ -130,6 +137,8 @@ impl Registry {
 struct Snapshot {
     scene: Scene,
     selection: Vec<NodeId>,
+    mode: EditMode,
+    edit: Option<EditState>,
 }
 
 /// The session: the state commands work on.
@@ -140,6 +149,21 @@ pub struct Session {
     pub selection: Vec<NodeId>,
     /// The camera the viewport looks through.
     pub camera: Camera,
+    /// Which overlays the canvas draws.
+    ///
+    /// The overlays are a view of the scene and not a part of it, so they
+    /// are not in the history and nothing is undone when they change.
+    pub overlays: OverlayFlags,
+    /// The file the session is working on, if it is working on one.
+    ///
+    /// It is not part of the model, so it is not in the history.
+    pub document: Option<String>,
+    /// Whether the work is on the objects or on the elements of one of them.
+    pub mode: EditMode,
+    /// The object being edited, and what of it is selected.
+    ///
+    /// It is set when the mode is Edit.
+    pub edit: Option<EditState>,
     /// The stack of states to go back to.
     undo: Vec<Snapshot>,
     /// The stack of states to go forward to.
@@ -162,6 +186,10 @@ impl Session {
             scene: alita_scene::default_scene(),
             selection: Vec::new(),
             camera: Camera::default(),
+            overlays: OverlayFlags::default(),
+            document: None,
+            mode: EditMode::Object,
+            edit: None,
             undo: Vec::new(),
             redo: Vec::new(),
             name_counters: HashMap::new(),
@@ -174,6 +202,10 @@ impl Session {
             scene,
             selection: Vec::new(),
             camera: Camera::default(),
+            overlays: OverlayFlags::default(),
+            document: None,
+            mode: EditMode::Object,
+            edit: None,
             undo: Vec::new(),
             redo: Vec::new(),
             name_counters: HashMap::new(),
@@ -195,6 +227,8 @@ impl Session {
         Snapshot {
             scene: self.scene.clone(),
             selection: self.selection.clone(),
+            mode: self.mode,
+            edit: self.edit.clone(),
         }
     }
 
@@ -202,6 +236,8 @@ impl Session {
     fn restore(&mut self, snapshot: Snapshot) {
         self.scene = snapshot.scene;
         self.selection = snapshot.selection;
+        self.mode = snapshot.mode;
+        self.edit = snapshot.edit;
     }
 
     /// Remember the current state, so the next change can be undone.
@@ -316,6 +352,33 @@ fn param_vec3(args: &Value, name: &str, default: Vec3) -> Result<Vec3> {
 }
 
 /// Read a string parameter from a command's arguments.
+/// A list of indices, as the commands that select elements take.
+///
+/// A list that is not there is an empty list: selecting nothing is a thing
+/// the caller can ask for.
+fn param_indices(args: &Value, name: &str) -> Result<Vec<u32>> {
+    let Some(value) = args.get(name) else {
+        return Ok(Vec::new());
+    };
+    let Some(list) = value.as_array() else {
+        return Err(EngineError::BadParameter {
+            name: name.to_string(),
+            reason: "expected a list of numbers".into(),
+        });
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let Some(index) = item.as_u64() else {
+            return Err(EngineError::BadParameter {
+                name: name.to_string(),
+                reason: "expected a list of numbers".into(),
+            });
+        };
+        out.push(index as u32);
+    }
+    Ok(out)
+}
+
 fn param_string(args: &Value, name: &str) -> Result<String> {
     match args.get(name) {
         Some(Value::String(s)) => Ok(s.clone()),
@@ -344,6 +407,24 @@ fn param_node(args: &Value, name: &str) -> Result<NodeId> {
 /// The commands every Alita build has.
 pub fn core_commands() -> Vec<CommandSpec> {
     vec![
+        CommandSpec {
+            id: "file.open",
+            label: "Open Model",
+            menu: &["File", "Open"],
+            shortcut: None,
+            params: r#"{"path":string}"#,
+            enabled: |_| Ok(()),
+            run: run_file_open,
+        },
+        CommandSpec {
+            id: "file.save",
+            label: "Save Model",
+            menu: &["File", "Save"],
+            shortcut: None,
+            params: r#"{"path":"optional path, the file that was opened by default"}"#,
+            enabled: |_| Ok(()),
+            run: run_file_save,
+        },
         CommandSpec {
             id: "object.add",
             label: "Add Object",
@@ -489,6 +570,78 @@ pub fn core_commands() -> Vec<CommandSpec> {
             run: run_mesh_subdivide,
         },
         CommandSpec {
+            id: "mesh.mode",
+            label: "Edit Mode",
+            menu: &["Mesh", "Mode"],
+            shortcut: None,
+            params: r#"{"mode":"object or edit"}"#,
+            enabled: |_| Ok(()),
+            run: run_mesh_mode,
+        },
+        CommandSpec {
+            id: "mesh.selectAll",
+            label: "Select All Elements",
+            menu: &["Select", "Edit"],
+            shortcut: None,
+            params: r#"{}"#,
+            enabled: in_edit_mode,
+            run: run_mesh_select_all,
+        },
+        CommandSpec {
+            id: "mesh.selectNone",
+            label: "Select No Elements",
+            menu: &["Select", "Edit"],
+            shortcut: None,
+            params: r#"{}"#,
+            enabled: in_edit_mode,
+            run: run_mesh_select_none,
+        },
+        CommandSpec {
+            id: "mesh.selectVertices",
+            label: "Select Vertices",
+            menu: &["Select", "Edit"],
+            shortcut: None,
+            params: r#"{"vertices":[numbers]}"#,
+            enabled: in_edit_mode,
+            run: run_mesh_select_vertices,
+        },
+        CommandSpec {
+            id: "mesh.selectEdges",
+            label: "Select Edges",
+            menu: &["Select", "Edit"],
+            shortcut: None,
+            params: r#"{"edges":[numbers]}"#,
+            enabled: in_edit_mode,
+            run: run_mesh_select_edges,
+        },
+        CommandSpec {
+            id: "mesh.selectFaces",
+            label: "Select Faces",
+            menu: &["Select", "Edit"],
+            shortcut: None,
+            params: r#"{"faces":[numbers]}"#,
+            enabled: in_edit_mode,
+            run: run_mesh_select_faces,
+        },
+        CommandSpec {
+            id: "mesh.moveVertices",
+            label: "Move Vertices",
+            menu: &["Mesh", "Move"],
+            shortcut: None,
+            params: r#"{"offset":[number,number,number]}"#,
+            enabled: in_edit_mode,
+            run: run_mesh_move_vertices,
+        },
+        CommandSpec {
+            id: "mesh.extrudeFaces",
+            label: "Extrude Faces",
+            menu: &["Mesh", "Extrude"],
+            shortcut: None,
+            params: r#"{"distance":number}"#,
+            enabled: in_edit_mode,
+            run: run_mesh_extrude_faces,
+        },
+        CommandSpec {
             id: "selection.set",
             label: "Select Object",
             menu: &["Select"],
@@ -549,6 +702,15 @@ pub fn core_commands() -> Vec<CommandSpec> {
             },
         },
         CommandSpec {
+            id: "canvas.setOverlay",
+            label: "Set Overlay",
+            menu: &["View"],
+            shortcut: None,
+            params: r#"{"layer":string,"visible":boolean}"#,
+            enabled: |_| Ok(()),
+            run: run_canvas_set_overlay,
+        },
+        CommandSpec {
             id: "viewport.orbit",
             label: "Orbit Camera",
             menu: &["View"],
@@ -556,6 +718,33 @@ pub fn core_commands() -> Vec<CommandSpec> {
             params: r#"{"yaw":number,"pitch":number,"distance":number}"#,
             enabled: |_| Ok(()),
             run: run_viewport_orbit,
+        },
+        CommandSpec {
+            id: "viewport.zoom",
+            label: "Zoom View",
+            menu: &["View"],
+            shortcut: None,
+            params: r#"{"factor":number,"pivot":"optional point to zoom towards, the point the camera looks at by default"}"#,
+            enabled: |_| Ok(()),
+            run: run_viewport_zoom,
+        },
+        CommandSpec {
+            id: "viewport.pan",
+            label: "Pan View",
+            menu: &["View"],
+            shortcut: None,
+            params: r#"{"offset":[x,y,z]}"#,
+            enabled: |_| Ok(()),
+            run: run_viewport_pan,
+        },
+        CommandSpec {
+            id: "viewport.frame",
+            label: "Frame Model",
+            menu: &["View"],
+            shortcut: None,
+            params: "{}",
+            enabled: |_| Ok(()),
+            run: run_viewport_frame,
         },
         CommandSpec {
             id: "viewport.focus",
@@ -621,6 +810,56 @@ fn target_node(session: &Session, args: &Value) -> Result<NodeId> {
         Some(Value::Number(_)) => param_node(args, "node"),
         _ => session.primary_selection(),
     }
+}
+
+/// Open a model file into the session.
+///
+/// The session becomes the file: the scene is what the file holds, and the
+/// history starts again, because the file is where the work is kept.
+fn run_file_open(session: &mut Session, args: &Value) -> Result<Value> {
+    let path = param_string(args, "path")?;
+    let scene = alita_gltf::load(std::path::Path::new(&path))
+        .map_err(|e| EngineError::Operation(e.to_string()))?;
+
+    session.scene = scene;
+    session.selection.clear();
+    session.mode = EditMode::Object;
+    session.edit = None;
+    session.undo.clear();
+    session.redo.clear();
+    session.document = Some(path.clone());
+
+    let summary = session.summary();
+    // How many of the objects have a picture on them. The renderer does not
+    // draw them yet, but they are in the file, and they are kept.
+    let textured = session
+        .scene
+        .ids()
+        .filter(|id| {
+            session
+                .scene
+                .node(*id)
+                .map(|n| n.material.base_color_texture.is_some())
+                .unwrap_or(false)
+        })
+        .count();
+    Ok(json!({"path": path, "objects": summary.node_count, "textures": textured}))
+}
+
+/// Save the session's model to a file.
+///
+/// Without a path the model goes back to the file it was opened from.
+fn run_file_save(session: &mut Session, args: &Value) -> Result<Value> {
+    let path = match args.get("path").and_then(Value::as_str) {
+        Some(path) => path.to_string(),
+        None => session.document.clone().ok_or_else(|| {
+            EngineError::Operation("there is no file to save the model to".into())
+        })?,
+    };
+    alita_gltf::save(&session.scene, std::path::Path::new(&path))
+        .map_err(|e| EngineError::Operation(e.to_string()))?;
+    session.document = Some(path.clone());
+    Ok(json!({"path": path}))
 }
 
 fn run_object_add(session: &mut Session, args: &Value) -> Result<Value> {
@@ -733,10 +972,18 @@ fn run_object_set_material(session: &mut Session, args: &Value) -> Result<Value>
     let metallic = param_f32(args, "metallic", 0.0)?;
     session.push_undo();
     if let Some(node) = session.scene.node_mut(id) {
+        // The pictures of the material are kept: setting a colour is not
+        // a reason to lose the textures that go with it.
+        let texture = node.material.base_color_texture.clone();
+        let metallic_roughness = node.material.metallic_roughness_texture.clone();
         node.material = Material {
             base_color: [color.x, color.y, color.z],
             roughness: roughness.clamp(0.0, 1.0),
             metallic: metallic.clamp(0.0, 1.0),
+            base_color_texture: texture,
+            metallic_roughness_texture: metallic_roughness,
+            normal_texture: node.material.normal_texture.clone(),
+            normal_scale: node.material.normal_scale,
         };
     }
     Ok(json!({"node": id.0}))
@@ -753,6 +1000,187 @@ fn run_object_set_visible(session: &mut Session, args: &Value) -> Result<Value> 
         node.visible = visible;
     }
     Ok(json!({"node": id.0, "visible": visible}))
+}
+
+/// Whether a command that works on the elements of an object is allowed.
+///
+/// It is only allowed in edit mode, and it says why when it is not.
+fn in_edit_mode(session: &Session) -> std::result::Result<(), String> {
+    if session.mode == EditMode::Edit {
+        Ok(())
+    } else {
+        Err("the session is not in edit mode".into())
+    }
+}
+
+/// Switch between working with objects and working with the elements of one.
+fn run_mesh_mode(session: &mut Session, args: &Value) -> Result<Value> {
+    let mode = param_string(args, "mode")?;
+    match mode.as_str() {
+        "edit" => {
+            let id = session.primary_selection()?;
+            if session.node(id)?.mesh.is_none() {
+                return Err(EngineError::NoMesh);
+            }
+            session.push_undo();
+            session.mode = EditMode::Edit;
+            session.edit = Some(EditState::new(id));
+            Ok(json!({"mode": "edit", "node": id.0}))
+        }
+        "object" => {
+            session.push_undo();
+            session.mode = EditMode::Object;
+            session.edit = None;
+            Ok(json!({"mode": "object"}))
+        }
+        other => Err(EngineError::BadParameter {
+            name: "mode".to_string(),
+            reason: format!("'{other}' is not a mode"),
+        }),
+    }
+}
+
+/// Select every vertex of the object being edited.
+fn run_mesh_select_all(session: &mut Session, _args: &Value) -> Result<Value> {
+    let id = session.edit.as_ref().ok_or(EngineError::NotInEditMode)?.node;
+    let mesh: Mesh = session.mesh(id)?.clone();
+    let vertices: Vec<u32> = (0..mesh.vertex_count() as u32).collect();
+
+    session.push_undo();
+    if let Some(edit) = session.edit.as_mut() {
+        edit.selection.select_vertices(&vertices);
+    }
+    Ok(json!({"vertices": vertices.len()}))
+}
+
+/// Select nothing of the object being edited.
+fn run_mesh_select_none(session: &mut Session, _args: &Value) -> Result<Value> {
+    session.edit.as_ref().ok_or(EngineError::NotInEditMode)?;
+    session.push_undo();
+    if let Some(edit) = session.edit.as_mut() {
+        edit.selection.clear();
+    }
+    Ok(json!({"selected": 0}))
+}
+
+/// Select some vertices of the object being edited.
+fn run_mesh_select_vertices(session: &mut Session, args: &Value) -> Result<Value> {
+    let id = session.edit.as_ref().ok_or(EngineError::NotInEditMode)?.node;
+    let vertices = param_indices(args, "vertices")?;
+    let mesh: Mesh = session.mesh(id)?.clone();
+    for &v in &vertices {
+        if v as usize >= mesh.vertex_count() {
+            return Err(EngineError::Operation(format!(
+                "vertex {v} is out of range (the mesh has {})",
+                mesh.vertex_count()
+            )));
+        }
+    }
+
+    session.push_undo();
+    if let Some(edit) = session.edit.as_mut() {
+        edit.selection.select_vertices(&vertices);
+    }
+    Ok(json!({"vertices": vertices.len()}))
+}
+
+/// Select some edges of the object being edited.
+fn run_mesh_select_edges(session: &mut Session, args: &Value) -> Result<Value> {
+    let id = session.edit.as_ref().ok_or(EngineError::NotInEditMode)?.node;
+    let edges = param_indices(args, "edges")?;
+    let mesh: Mesh = session.mesh(id)?.clone();
+    let available = mesh.edges().len();
+    for &e in &edges {
+        if e as usize >= available {
+            return Err(EngineError::Operation(format!(
+                "edge {e} is out of range (the mesh has {available})"
+            )));
+        }
+    }
+
+    session.push_undo();
+    if let Some(edit) = session.edit.as_mut() {
+        edit.selection.select_edges(&edges);
+    }
+    Ok(json!({"edges": edges.len()}))
+}
+
+/// Select some faces of the object being edited.
+fn run_mesh_select_faces(session: &mut Session, args: &Value) -> Result<Value> {
+    let id = session.edit.as_ref().ok_or(EngineError::NotInEditMode)?.node;
+    let faces = param_indices(args, "faces")?;
+    let mesh: Mesh = session.mesh(id)?.clone();
+    for &f in &faces {
+        if f as usize >= mesh.face_count() {
+            return Err(EngineError::Operation(format!(
+                "face {f} is out of range (the mesh has {})",
+                mesh.face_count()
+            )));
+        }
+    }
+
+    session.push_undo();
+    if let Some(edit) = session.edit.as_mut() {
+        edit.selection.select_faces(&faces);
+    }
+    Ok(json!({"faces": faces.len()}))
+}
+
+/// Move the selected vertices.
+///
+/// The offset is given in world space, because that is how the world looks;
+/// the mesh is in the object's own space, so the offset is turned into it.
+fn run_mesh_move_vertices(session: &mut Session, args: &Value) -> Result<Value> {
+    let id = session.edit.as_ref().ok_or(EngineError::NotInEditMode)?.node;
+    let offset = param_vec3(args, "offset", Vec3::ZERO)?;
+    let mesh: Mesh = session.mesh(id)?.clone();
+    let selection = session
+        .edit
+        .as_ref()
+        .ok_or(EngineError::NotInEditMode)?
+        .selection
+        .clone();
+    let vertices = selection.vertices_to_move(&mesh);
+    if vertices.is_empty() {
+        return Err(EngineError::NothingSelected);
+    }
+
+    let world = session.scene.world_transform(id);
+    let local = alita_ops::local_delta_for_world_move(world, offset);
+    let moved = alita_ops::translate_vertices(&mesh, &vertices, local)
+        .map_err(|e| EngineError::Operation(e.to_string()))?;
+
+    session.push_undo();
+    if let Some(node) = session.scene.node_mut(id) {
+        node.mesh = Some(moved);
+    }
+    Ok(json!({"node": id.0, "moved": vertices.len()}))
+}
+
+/// Extrude the selected faces.
+fn run_mesh_extrude_faces(session: &mut Session, args: &Value) -> Result<Value> {
+    let id = session.edit.as_ref().ok_or(EngineError::NotInEditMode)?.node;
+    let distance = param_f32(args, "distance", 1.0)?;
+    let mesh: Mesh = session.mesh(id)?.clone();
+    let selection = session
+        .edit
+        .as_ref()
+        .ok_or(EngineError::NotInEditMode)?
+        .selection
+        .clone();
+    let faces: Vec<usize> = selection.faces.iter().map(|&f| f as usize).collect();
+    if faces.is_empty() {
+        return Err(EngineError::NothingSelected);
+    }
+
+    let extruded = alita_ops::extrude_faces(&mesh, &faces, distance)
+        .map_err(|e| EngineError::Operation(e.to_string()))?;
+
+    session.push_undo();
+    if let Some(node) = session.scene.node_mut(id) {
+        node.mesh = Some(extruded);
+    }
+    Ok(json!({"node": id.0, "faces": faces.len()}))
 }
 
 fn run_mesh_extrude(session: &mut Session, args: &Value) -> Result<Value> {
@@ -798,6 +1226,23 @@ fn run_selection_clear(session: &mut Session, _args: &Value) -> Result<Value> {
     Ok(json!({"ok": true}))
 }
 
+/// Turn an overlay of the canvas on or off.
+///
+/// The overlays are a view of the scene and not a part of it, so nothing is
+/// pushed onto the undo stack: turning the grid off is not a change to the
+/// model and there is nothing to undo.
+fn run_canvas_set_overlay(session: &mut Session, args: &Value) -> Result<Value> {
+    let layer = param_string(args, "layer")?;
+    let visible = args
+        .get("visible")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !session.overlays.set(&layer, visible) {
+        return Err(EngineError::UnknownOverlay(layer));
+    }
+    Ok(json!({"layer": layer, "visible": visible}))
+}
+
 fn run_viewport_orbit(session: &mut Session, args: &Value) -> Result<Value> {
     let yaw = param_f32(args, "yaw", 0.0)?.to_radians();
     let pitch = param_f32(args, "pitch", 0.0)?.to_radians();
@@ -807,6 +1252,92 @@ fn run_viewport_orbit(session: &mut Session, args: &Value) -> Result<Value> {
     let position = alita_geom::spherical_position(target, distance, yaw, pitch);
     session.camera = Camera::orbit(position, target);
     Ok(json!({"position": session.camera.position.to_array()}))
+}
+
+/// Move the camera nearer to the model, or further away.
+///
+/// The factor says how much nearer: a factor of two puts the camera half as
+/// far away, so the model looks twice as big. The pivot is the point that
+/// stays where it is; it is the point the camera looks at by default.
+fn run_viewport_zoom(session: &mut Session, args: &Value) -> Result<Value> {
+    let factor = param_f32(args, "factor", 1.0)?;
+    if factor <= 0.0 || !factor.is_finite() {
+        return Err(EngineError::BadParameter {
+            name: "factor".into(),
+            reason: "expected a number above zero".into(),
+        });
+    }
+    let camera = session.camera;
+    let pivot = match args.get("pivot") {
+        Some(Value::Array(_)) => param_vec3(args, "pivot", camera.target)?,
+        _ => camera.target,
+    };
+    let distance = (camera.position - camera.target).length();
+    if distance <= f32::EPSILON {
+        return Err(EngineError::Operation(
+            "the camera is on the model, so it cannot move".into(),
+        ));
+    }
+
+    // The camera may not come nearer than a small part of the model, or it
+    // would end up inside it with nothing to see, and it may not go further
+    // than the far plane of the camera reaches. The factor is held inside
+    // those bounds, so the camera lands on the edge of them rather than
+    // past it.
+    let radius = session.scene.bounds().bounding_sphere().1;
+    let nearest = (radius * 0.01).max(0.001);
+    let furthest = 1000.0;
+    let factor = factor.clamp(distance / furthest, distance / nearest);
+
+    // The camera and the point it looks at both move towards the pivot, so
+    // the pivot stays where it is on the screen and the view does not turn.
+    let share = 1.0 - 1.0 / factor;
+    let position = camera.position + (pivot - camera.position) * share;
+    let target = camera.target + (pivot - camera.target) * share;
+    session.camera = Camera::orbit(position, target);
+    Ok(json!({
+        "position": session.camera.position.to_array(),
+        "target": session.camera.target.to_array(),
+    }))
+}
+
+/// Slide the view sideways over the scene.
+///
+/// The camera and the point it looks at move together, so the scene slides
+/// under the pointer without the view turning.
+fn run_viewport_pan(session: &mut Session, args: &Value) -> Result<Value> {
+    let offset = param_vec3(args, "offset", Vec3::ZERO)?;
+    session.camera.position += offset;
+    session.camera.target += offset;
+    Ok(json!({
+        "position": session.camera.position.to_array(),
+        "target": session.camera.target.to_array(),
+    }))
+}
+
+/// Put the camera where the whole model can be seen.
+///
+/// The direction the camera looks from is kept, so the model does not jump
+/// about in the window: only how far away it is and what it looks at change.
+fn run_viewport_frame(session: &mut Session, _args: &Value) -> Result<Value> {
+    let bounds = session.scene.bounds();
+    if bounds.is_empty() {
+        return Err(EngineError::Operation("there is nothing to frame".into()));
+    }
+    let (centre, radius) = bounds.bounding_sphere();
+    // The camera is pulled back far enough for the whole model to fit in the
+    // height of the view, which is the tighter of the two when the window is
+    // wider than it is tall.
+    let radius = radius.max(0.5);
+    let distance = radius / (session.camera.fov_y * 0.5).sin();
+    let mut direction = (session.camera.position - session.camera.target).normalize_or_zero();
+    if direction.length_squared() == 0.0 {
+        // The camera was sitting on the model, so it has no direction of its
+        // own to keep.
+        direction = Vec3::new(0.0, 0.6, 1.0).normalize();
+    }
+    session.camera = Camera::orbit(centre + direction * distance, centre);
+    Ok(json!({"target": centre.to_array(), "distance": distance}))
 }
 
 fn run_viewport_focus(session: &mut Session, args: &Value) -> Result<Value> {
@@ -1091,5 +1622,283 @@ mod tests {
         dispatch(&mut s, &r, "viewport.focus", &json!({})).expect("focus");
         // The camera now looks at the cube, which sits at the origin.
         assert!(s.camera.target.length() < 2.0);
+    }
+
+    #[test]
+    fn zooming_makes_the_model_bigger() {
+        let (mut s, r) = session_with_registry();
+        let before = s.camera.position.distance(s.camera.target);
+        let direction = s.camera.position - s.camera.target;
+
+        dispatch(&mut s, &r, "viewport.zoom", &json!({"factor": 2.0})).expect("zoom");
+
+        // The camera is half as far away...
+        let after = s.camera.position.distance(s.camera.target);
+        assert!(
+            (after - before / 2.0).abs() < 1e-4,
+            "the camera is {after} away instead of {}",
+            before / 2.0
+        );
+        // ...and it looks the same way as before.
+        let now = s.camera.position - s.camera.target;
+        assert!(
+            now.normalize().dot(direction.normalize()) > 0.999,
+            "the view turned while it zoomed"
+        );
+    }
+
+    #[test]
+    fn zooming_in_does_not_take_the_camera_into_the_model() {
+        let (mut s, r) = session_with_registry();
+        // A great many zooms in.
+        for _ in 0..200 {
+            dispatch(&mut s, &r, "viewport.zoom", &json!({"factor": 1.1})).expect("zoom");
+        }
+
+        // The camera stopped short of the model, so the view still works.
+        let distance = s.camera.position.distance(s.camera.target);
+        assert!(distance > 0.01, "the camera is {distance} from the model");
+    }
+
+    #[test]
+    fn zooming_towards_a_point_leaves_that_point_where_it_is() {
+        let (mut s, r) = session_with_registry();
+        let pivot = Vec3::new(1.0, 0.5, -0.5);
+        let before = s.camera.position - pivot;
+
+        dispatch(
+            &mut s,
+            &r,
+            "viewport.zoom",
+            &json!({"factor": 2.0, "pivot": pivot.to_array()}),
+        )
+        .expect("zoom");
+
+        // The pivot is in the same direction from the camera, so it has not
+        // moved on the screen.
+        let after = s.camera.position - pivot;
+        assert!(
+            before.normalize().dot(after.normalize()) > 0.999,
+            "the pivot moved on the screen"
+        );
+        // And the camera is nearer to it.
+        assert!(after.length() < before.length(), "the camera did not come nearer");
+    }
+
+    #[test]
+    fn panning_moves_the_camera_and_its_target_together() {
+        let (mut s, r) = session_with_registry();
+        let before = s.camera.position;
+        let distance = s.camera.position.distance(s.camera.target);
+
+        dispatch(
+            &mut s,
+            &r,
+            "viewport.pan",
+            &json!({"offset": [1.0, 0.0, 0.0]}),
+        )
+        .expect("pan");
+
+        // The camera moved sideways...
+        assert!(
+            (s.camera.position.x - before.x - 1.0).abs() < 1e-5,
+            "the camera is at {:?}",
+            s.camera.position
+        );
+        // ...and it still looks at the same thing from the same distance.
+        assert!((s.camera.target.x - 1.0).abs() < 1e-5, "the target did not follow");
+        assert!(
+            (s.camera.position.distance(s.camera.target) - distance).abs() < 1e-5,
+            "the view turned while it panned"
+        );
+    }
+
+    #[test]
+    fn framing_the_model_moves_the_camera_to_it() {
+        let (mut s, r) = session_with_registry();
+        dispatch(&mut s, &r, "selection.set", &json!({"node": 0})).expect("select");
+        dispatch(
+            &mut s,
+            &r,
+            "object.translate",
+            &json!({"offset": [100.0, 0.0, 0.0]}),
+        )
+        .expect("move");
+        dispatch(&mut s, &r, "viewport.frame", &json!({})).expect("frame");
+
+        // The camera looks at the model, wherever the model was moved to.
+        assert!(
+            (s.camera.target.x - 100.0).abs() < 1.0,
+            "the camera looks at {:?}",
+            s.camera.target
+        );
+        // And it stands far enough away to see the whole of it.
+        assert!(
+            s.camera.position.distance(s.camera.target) > 1.0,
+            "the camera is too close"
+        );
+    }
+
+    #[test]
+    fn framing_a_model_that_is_not_there_is_an_error() {
+        let (mut s, r) = session_with_registry();
+        s.scene = alita_scene::Scene::new();
+        let err = dispatch(&mut s, &r, "viewport.frame", &json!({})).expect_err("should fail");
+        assert!(
+            err.to_string().contains("nothing to frame"),
+            "the error was {err}"
+        );
+    }
+
+    #[test]
+    fn edit_mode_needs_an_object_to_edit() {
+        let (mut s, r) = session_with_registry();
+        let err = dispatch(&mut s, &r, "mesh.mode", &json!({"mode": "edit"}))
+            .expect_err("should fail");
+        assert!(matches!(err, EngineError::NothingSelected), "{err:?}");
+    }
+
+    #[test]
+    fn entering_edit_mode_records_the_object() {
+        let (mut s, r) = session_with_registry();
+        dispatch(&mut s, &r, "selection.set", &json!({"node": 0})).expect("select");
+        dispatch(&mut s, &r, "mesh.mode", &json!({"mode": "edit"})).expect("edit mode");
+        assert_eq!(s.mode, EditMode::Edit);
+        assert_eq!(s.edit.as_ref().map(|e| e.node), Some(NodeId(0)));
+    }
+
+    #[test]
+    fn the_element_commands_need_edit_mode() {
+        let (mut s, r) = session_with_registry();
+        let err = dispatch(&mut s, &r, "mesh.selectVertices", &json!({"vertices": [0]}))
+            .expect_err("should fail");
+        assert!(matches!(err, EngineError::NotInEditMode), "{err:?}");
+    }
+
+    #[test]
+    fn a_selected_face_covers_its_vertices() {
+        let (mut s, r) = session_with_registry();
+        dispatch(&mut s, &r, "selection.set", &json!({"node": 0})).expect("select");
+        dispatch(&mut s, &r, "mesh.mode", &json!({"mode": "edit"})).expect("edit mode");
+        dispatch(&mut s, &r, "mesh.selectFaces", &json!({"faces": [0]})).expect("select face");
+        let edit = s.edit.as_ref().expect("edit state");
+        assert_eq!(edit.selection.faces, vec![0]);
+        assert!(
+            edit.selection.vertices.is_empty(),
+            "a face selection is a face selection"
+        );
+    }
+
+    #[test]
+    fn moving_a_vertex_moves_it_along_the_world_axes() {
+        let (mut s, r) = session_with_registry();
+        dispatch(&mut s, &r, "selection.set", &json!({"node": 0})).expect("select");
+        dispatch(&mut s, &r, "mesh.mode", &json!({"mode": "edit"})).expect("edit mode");
+        dispatch(&mut s, &r, "mesh.selectVertices", &json!({"vertices": [0]})).expect("select");
+        let before = s.scene.node(NodeId(0)).unwrap().mesh.as_ref().unwrap().positions[0];
+        dispatch(&mut s, &r, "mesh.moveVertices", &json!({"offset": [1.0, 0.0, 0.0]}))
+            .expect("move");
+        let after = s.scene.node(NodeId(0)).unwrap().mesh.as_ref().unwrap().positions[0];
+        assert!(
+            (after.x - before.x - 1.0).abs() < 1e-4,
+            "{before:?} moved to {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_move_is_one_undo_step() {
+        let (mut s, r) = session_with_registry();
+        dispatch(&mut s, &r, "selection.set", &json!({"node": 0})).expect("select");
+        dispatch(&mut s, &r, "mesh.mode", &json!({"mode": "edit"})).expect("edit mode");
+        dispatch(&mut s, &r, "mesh.selectVertices", &json!({"vertices": [0]})).expect("select");
+        let before = s.scene.node(NodeId(0)).unwrap().mesh.as_ref().unwrap().positions[0];
+        dispatch(&mut s, &r, "mesh.moveVertices", &json!({"offset": [1.0, 0.0, 0.0]}))
+            .expect("move");
+        dispatch(&mut s, &r, "edit.undo", &json!({})).expect("undo");
+        let after = s.scene.node(NodeId(0)).unwrap().mesh.as_ref().unwrap().positions[0];
+        assert!(
+            (after - before).length() < 1e-5,
+            "the undo did not put the vertex back: {before:?} to {after:?}"
+        );
+    }
+
+    #[test]
+    fn leaving_edit_mode_forgets_the_selection() {
+        let (mut s, r) = session_with_registry();
+        dispatch(&mut s, &r, "selection.set", &json!({"node": 0})).expect("select");
+        dispatch(&mut s, &r, "mesh.mode", &json!({"mode": "edit"})).expect("edit mode");
+        dispatch(&mut s, &r, "mesh.selectAll", &json!({})).expect("select all");
+        dispatch(&mut s, &r, "mesh.mode", &json!({"mode": "object"})).expect("object mode");
+        assert_eq!(s.mode, EditMode::Object);
+        assert!(s.edit.is_none(), "the edit state was kept");
+    }
+
+    #[test]
+    fn extruding_a_face_adds_the_walls_around_it() {
+        let (mut s, r) = session_with_registry();
+        dispatch(&mut s, &r, "selection.set", &json!({"node": 0})).expect("select");
+        dispatch(&mut s, &r, "mesh.mode", &json!({"mode": "edit"})).expect("edit mode");
+        dispatch(&mut s, &r, "mesh.selectFaces", &json!({"faces": [0]})).expect("select");
+        let before = s.scene.node(NodeId(0)).unwrap().mesh.as_ref().unwrap().face_count();
+        dispatch(&mut s, &r, "mesh.extrudeFaces", &json!({"distance": 1.0})).expect("extrude");
+        let after = s.scene.node(NodeId(0)).unwrap().mesh.as_ref().unwrap().face_count();
+        assert!(after > before, "the extrusion added no faces");
+    }
+
+    #[test]
+    fn a_model_file_can_be_saved_and_opened_again() {
+        let (mut s, r) = session_with_registry();
+        let path = std::env::temp_dir().join(format!("alita-engine-{}.glb", std::process::id()));
+        let path = path.to_string_lossy().to_string();
+
+        dispatch(&mut s, &r, "file.save", &json!({"path": path})).expect("save");
+        assert_eq!(s.document.as_deref(), Some(path.as_str()));
+
+        let (mut opened, r) = session_with_registry();
+        dispatch(&mut opened, &r, "file.open", &json!({"path": path})).expect("open");
+        assert_eq!(
+            opened.scene.node_count(),
+            s.scene.node_count(),
+            "the file came back with a different number of objects"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn opening_a_file_starts_a_new_history() {
+        let (mut s, r) = session_with_registry();
+        dispatch(&mut s, &r, "object.add", &json!({"shape": "cube"})).expect("add");
+        assert!(s.undo_depth() > 0);
+
+        let path = std::env::temp_dir().join(format!("alita-engine-history-{}.glb", std::process::id()));
+        let path = path.to_string_lossy().to_string();
+        dispatch(&mut s, &r, "file.save", &json!({"path": path})).expect("save");
+        dispatch(&mut s, &r, "file.open", &json!({"path": path})).expect("open");
+
+        assert_eq!(s.undo_depth(), 0, "the history of the old scene is still there");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_says_so() {
+        let (mut s, r) = session_with_registry();
+        let err = dispatch(
+            &mut s,
+            &r,
+            "file.open",
+            &json!({"path": "/nowhere/at/all/nothing.glb"}),
+        )
+        .expect_err("should fail");
+        assert!(
+            err.to_string().contains("could not read"),
+            "the reason was not clear: {err}"
+        );
+    }
+
+    #[test]
+    fn saving_without_a_file_is_an_error() {
+        let (mut s, r) = session_with_registry();
+        let err = dispatch(&mut s, &r, "file.save", &json!({})).expect_err("should fail");
+        assert!(err.to_string().contains("no file"), "{err}");
     }
 }

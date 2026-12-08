@@ -34,6 +34,10 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         alita_ui::handle_keys(&mut self.ui, &ctx);
 
+        // The agent edits the file, so the window watches it and shows what
+        // is in it now.
+        self.ui.reload_if_changed();
+
         // The scene is rendered first, then the UI is drawn on top of it.
         self.ui.draw_in(ui);
 
@@ -48,9 +52,24 @@ impl eframe::App for App {
 /// The window is drawn in the dark theme unless "--theme" says otherwise, as
 /// in "--theme studio-light" or "--theme=studio-light". A name that is not a
 /// theme is reported and the dark theme is used.
-fn theme_from_args() -> Theme {
+/// What the command line asks for.
+struct Options {
+    /// The palette the window is drawn with.
+    theme: Theme,
+    /// The model file to open.
+    model: Option<String>,
+}
+
+/// Read the options from the command line.
+///
+/// The theme is read as before, and anything that is not an option is taken
+/// to be the model file to open.
+fn options_from_args() -> Options {
+    let mut options = Options {
+        theme: Theme::StudioDark,
+        model: None,
+    };
     let mut args = std::env::args().skip(1);
-    let mut theme = Theme::StudioDark;
     while let Some(arg) = args.next() {
         let name = if let Some(name) = arg.strip_prefix("--theme=") {
             Some(name.to_string())
@@ -59,15 +78,22 @@ fn theme_from_args() -> Theme {
         } else {
             None
         };
-        let Some(name) = name else {
+        if let Some(name) = name {
+            match Theme::from_name(&name) {
+                Some(found) => options.theme = found,
+                None => eprintln!(
+                    "unknown theme '{name}', using {}",
+                    options.theme.label()
+                ),
+            }
             continue;
-        };
-        match Theme::from_name(&name) {
-            Some(found) => theme = found,
-            None => eprintln!("unknown theme '{name}', using {}", theme.label()),
         }
+        if arg.starts_with("--") {
+            continue;
+        }
+        options.model = Some(arg);
     }
-    theme
+    options
 }
 
 /// The window options.
@@ -85,14 +111,30 @@ fn native_options() -> eframe::NativeOptions {
 fn main() -> eframe::Result {
     env_logger::init();
 
-    let theme = theme_from_args();
+    let settings = options_from_args();
     let options = native_options();
     eframe::run_native(
         "Alita",
         options,
         Box::new(|cc| {
             let mut app = App::new();
-            app.ui.set_theme(theme);
+            app.ui.set_theme(settings.theme);
+
+            // The model file the command line names is opened, so the window
+            // shows the model the agent is working on.
+            if let Some(path) = &settings.model {
+                if !app
+                    .ui
+                    .run_command("file.open", &serde_json::json!({"path": path}))
+                    && let Some(error) = &app.ui.last_error
+                {
+                    eprintln!("could not open {path}: {error}");
+                } else {
+                    // The camera is put where the model is, so it can be
+                    // seen without hunting for it.
+                    app.ui.run("viewport.frame");
+                }
+            }
 
             // egui owns the device, so the renderer uses it rather than
             // creating one of its own.

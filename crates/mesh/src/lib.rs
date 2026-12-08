@@ -5,9 +5,11 @@
 //! four corners rather than two triangles. That keeps the data editable: the
 //! renderer triangulates on the way out, the modeller keeps the quads.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use alita_geom::{Aabb, Vec3};
+use alita_geom::{Aabb, Vec2, Vec3};
+use earcut::Earcut;
 use serde::{Deserialize, Serialize};
 
 /// One face of a mesh: a loop of vertex indices, wound counter-clockwise when
@@ -47,6 +49,18 @@ pub struct Mesh {
     pub positions: Vec<Vec3>,
     /// Per-vertex normals. Empty means "compute them".
     pub normals: Vec<Vec3>,
+    /// The texture coordinates of the vertices, if the mesh has any.
+    ///
+    /// They are either empty, which means the mesh has none, or one per
+    /// vertex, in the same order as the positions.
+    pub uvs: Vec<Vec2>,
+    /// The tangents of the vertices, if the mesh has any.
+    ///
+    /// A tangent says which way the texture runs across the surface, and
+    /// the fourth number says which way the texture turns. They are either
+    /// empty, which means the mesh has none, or one per vertex, in the same
+    /// order as the positions.
+    pub tangents: Vec<[f32; 4]>,
     /// Faces, each a loop of vertex indices.
     pub faces: Vec<Face>,
     /// The materials the faces use, by slot index.
@@ -77,7 +91,59 @@ impl Mesh {
     /// Add a vertex, returning its index.
     pub fn add_vertex(&mut self, position: Vec3) -> u32 {
         self.positions.push(position);
+        if !self.uvs.is_empty() {
+            // The texture coordinates stay one per vertex.
+            self.uvs.push(Vec2::ZERO);
+        }
         (self.positions.len() - 1) as u32
+    }
+
+    /// Whether the mesh has texture coordinates.
+    pub fn has_uvs(&self) -> bool {
+        !self.uvs.is_empty()
+    }
+
+    /// The texture coordinate of a vertex, or zero when the mesh has none.
+    pub fn uv_of(&self, index: u32) -> Vec2 {
+        self.uvs.get(index as usize).copied().unwrap_or(Vec2::ZERO)
+    }
+
+    /// Set the texture coordinate of a vertex.
+    ///
+    /// A mesh that had no texture coordinates gets one for every vertex, so
+    /// that the coordinates stay one per vertex.
+    pub fn set_uv(&mut self, index: u32, uv: Vec2) {
+        let index = index as usize;
+        if self.uvs.is_empty() {
+            self.uvs = vec![Vec2::ZERO; self.positions.len().max(index + 1)];
+        }
+        if let Some(slot) = self.uvs.get_mut(index) {
+            *slot = uv;
+        }
+    }
+
+    /// Set the texture coordinates of every vertex.
+    pub fn set_uvs(&mut self, uvs: Vec<Vec2>) {
+        self.uvs = uvs;
+    }
+
+    /// Whether the mesh has tangents.
+    pub fn has_tangents(&self) -> bool {
+        !self.tangents.is_empty()
+    }
+
+    /// The tangent of a vertex, or the tangent along the first axis when the
+    /// mesh has none.
+    pub fn tangent_of(&self, index: u32) -> [f32; 4] {
+        self.tangents
+            .get(index as usize)
+            .copied()
+            .unwrap_or([1.0, 0.0, 0.0, 1.0])
+    }
+
+    /// Set the tangents of every vertex.
+    pub fn set_tangents(&mut self, tangents: Vec<[f32; 4]>) {
+        self.tangents = tangents;
     }
 
     /// Add a face over the given vertex indices.
@@ -181,6 +247,10 @@ impl Mesh {
     /// afterwards give hard edges. This is what a cube needs to look like a cube.
     pub fn split_hard_edges(&mut self) {
         let mut positions = Vec::new();
+        let mut uvs = Vec::new();
+        let mut tangents = Vec::new();
+        let keep_uvs = self.uvs.len() == self.positions.len();
+        let keep_tangents = self.tangents.len() == self.positions.len();
         let mut faces = Vec::with_capacity(self.faces.len());
         for face in &self.faces {
             let mut indices = Vec::with_capacity(face.indices.len());
@@ -189,6 +259,12 @@ impl Mesh {
                     continue;
                 };
                 positions.push(p);
+                if keep_uvs {
+                    uvs.push(self.uv_of(i));
+                }
+                if keep_tangents {
+                    tangents.push(self.tangent_of(i));
+                }
                 indices.push((positions.len() - 1) as u32);
             }
             faces.push(Face {
@@ -197,6 +273,16 @@ impl Mesh {
             });
         }
         self.positions = positions;
+        if keep_uvs {
+            self.uvs = uvs;
+        } else {
+            self.uvs.clear();
+        }
+        if keep_tangents {
+            self.tangents = tangents;
+        } else {
+            self.tangents.clear();
+        }
         self.faces = faces;
         self.normals.clear();
     }
@@ -260,123 +346,77 @@ fn polygon_normal(pts: &[Vec3]) -> Vec3 {
 
 /// Triangulate a polygon given by vertex indices.
 ///
-/// Uses a fan for convex polygons and ear clipping for concave ones. The result
-/// has the same winding as the input.
+/// The polygon is flattened onto its own plane and clipped into triangles
+/// there, so the result has the same winding as the input.
 pub fn triangulate(indices: &[u32], positions: &[Vec3]) -> Vec<[u32; 3]> {
-    if indices.len() < 3 {
+    // The points of the polygon, and the vertex each of them came from.
+    let mut points: Vec<Vec3> = Vec::with_capacity(indices.len());
+    let mut sources: Vec<u32> = Vec::with_capacity(indices.len());
+    for &index in indices {
+        let Some(point) = positions.get(index as usize) else {
+            continue;
+        };
+        points.push(*point);
+        sources.push(index);
+    }
+    if points.len() < 3 {
         return Vec::new();
     }
-    let pts: Vec<Vec3> = indices
+    if points.len() == 3 {
+        return vec![[sources[0], sources[1], sources[2]]];
+    }
+
+    // The plane the polygon lies in, and two axes in it. The axes come from
+    // the polygon's own normal, so its winding is kept: a triangle that
+    // turns one way on the plane turns the same way on the polygon.
+    let normal = polygon_normal(&points);
+    if normal.length_squared() < f32::EPSILON {
+        // The polygon has no area, so there is nothing to draw.
+        return Vec::new();
+    }
+    let normal = normal.normalize();
+    let tangent = normal.cross(Vec3::Z).normalize_or_zero();
+    let tangent = if tangent.length_squared() < f32::EPSILON {
+        normal.cross(Vec3::X).normalize()
+    } else {
+        tangent
+    };
+    let bitangent = normal.cross(tangent);
+
+    let origin = points[0];
+    let flat: Vec<[f64; 2]> = points
         .iter()
-        .filter_map(|&i| positions.get(i as usize).copied())
+        .map(|p| {
+            let d = *p - origin;
+            [d.dot(tangent) as f64, d.dot(bitangent) as f64]
+        })
         .collect();
-    if pts.len() < 3 {
-        return Vec::new();
-    }
-    if pts.len() == 3 {
-        return vec![[indices[0], indices[1], indices[2]]];
-    }
 
-    let plane_normal = polygon_normal(&pts);
-    if is_convex_polygon(&pts, plane_normal) {
-        let mut out = Vec::with_capacity(pts.len() - 2);
-        for i in 1..pts.len() - 1 {
-            out.push([indices[0], indices[i], indices[i + 1]]);
-        }
-        return out;
-    }
-    ear_clip(indices, &pts, plane_normal)
+    // The triangles are clipped out of the flat polygon, and the flat
+    // indices are turned back into vertex indices.
+    let mut triangles: Vec<u32> = Vec::new();
+    CLIPPER.with(|clipper| {
+        clipper
+            .borrow_mut()
+            .earcut_slice(&flat, &[], &mut triangles);
+    });
+
+    triangles
+        .chunks_exact(3)
+        .filter_map(|t| {
+            let a = *sources.get(t[0] as usize)?;
+            let b = *sources.get(t[1] as usize)?;
+            let c = *sources.get(t[2] as usize)?;
+            Some([a, b, c])
+        })
+        .collect()
 }
 
-/// Whether every corner of the polygon turns the same way.
-fn is_convex_polygon(pts: &[Vec3], normal: Vec3) -> bool {
-    if pts.len() < 4 {
-        return true;
-    }
-    for i in 0..pts.len() {
-        let a = pts[i];
-        let b = pts[(i + 1) % pts.len()];
-        let c = pts[(i + 2) % pts.len()];
-        let cross = (b - a).cross(c - b);
-        if cross.dot(normal) < 0.0 {
-            return false;
-        }
-    }
-    true
-}
-
-/// Clip ears off a concave polygon until only a triangle is left.
-fn ear_clip(indices: &[u32], pts: &[Vec3], normal: Vec3) -> Vec<[u32; 3]> {
-    let n = pts.len();
-    let mut remaining: Vec<usize> = (0..n).collect();
-    let mut out = Vec::new();
-    let mut guard = 0;
-
-    while remaining.len() > 3 {
-        let mut clipped = false;
-        for k in 0..remaining.len() {
-            let i0 = remaining[(k + remaining.len() - 1) % remaining.len()];
-            let i1 = remaining[k];
-            let i2 = remaining[(k + 1) % remaining.len()];
-
-            let a = pts[i0];
-            let b = pts[i1];
-            let c = pts[i2];
-            let cross = (b - a).cross(c - b);
-            if cross.dot(normal) <= 0.0 {
-                continue; // reflex corner, not an ear
-            }
-            // The ear must not contain any other vertex.
-            let contains = remaining.iter().any(|&j| {
-                if j == i0 || j == i1 || j == i2 {
-                    return false;
-                }
-                point_in_triangle(pts[j], a, b, c)
-            });
-            if contains {
-                continue;
-            }
-            out.push([indices[i0], indices[i1], indices[i2]]);
-            remaining.remove(k);
-            clipped = true;
-            break;
-        }
-        if !clipped {
-            // Degenerate polygon: fall back to a fan so the geometry still renders.
-            break;
-        }
-        guard += 1;
-        if guard > n * n {
-            break;
-        }
-    }
-
-    if remaining.len() == 3 {
-        out.push([
-            indices[remaining[0]],
-            indices[remaining[1]],
-            indices[remaining[2]],
-        ]);
-    } else if remaining.len() > 3 {
-        for i in 1..remaining.len() - 1 {
-            out.push([
-                indices[remaining[0]],
-                indices[remaining[i]],
-                indices[remaining[i + 1]],
-            ]);
-        }
-    }
-    out
-}
-
-/// Whether p lies inside the triangle a, b, c.
-fn point_in_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> bool {
-    let d1 = (b - a).cross(p - a).dot((c - a).cross(b - a));
-    let d2 = (c - b).cross(p - b).dot((a - b).cross(c - b));
-    let d3 = (a - c).cross(p - c).dot((b - c).cross(a - c));
-    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(neg && pos)
+// The ear clipper, kept between calls. The scene is drawn again on
+// every frame, and the clipper holds on to its scratch space, so it is kept
+// rather than built again each time.
+thread_local! {
+    static CLIPPER: RefCell<Earcut<f64>> = RefCell::new(Earcut::new());
 }
 
 /// A unit cube centred on the origin, with six quad faces.
@@ -559,6 +599,63 @@ mod tests {
             })
             .sum();
         assert!((area - 3.0).abs() < 1e-4, "area was {area}");
+    }
+
+    #[test]
+    fn the_texture_coordinates_follow_the_corners_when_the_edges_are_split() {
+        let mut mesh = Mesh::new();
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            mesh.add_vertex(Vec3::new(x, y, 0.0));
+        }
+        mesh.set_uvs(vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ]);
+        mesh.add_face(vec![0, 1, 2, 3]);
+
+        mesh.split_hard_edges();
+
+        assert!(mesh.has_uvs(), "the texture coordinates were lost");
+        assert_eq!(mesh.uvs.len(), mesh.vertex_count());
+        // The corner that was at the bottom left is still at the bottom left
+        // of the picture.
+        assert!((mesh.uv_of(0) - Vec2::new(0.0, 0.0)).length() < 1e-6);
+        assert!((mesh.uv_of(2) - Vec2::new(1.0, 1.0)).length() < 1e-6);
+    }
+
+    #[test]
+    fn the_tangents_survive_a_split_of_hard_edges() {
+        let mut m = Mesh::new();
+        for position in [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(2.0, 2.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        ] {
+            m.add_vertex(position);
+        }
+        // Two faces that share their corners, so the split has
+        // something to split.
+        m.add_face(vec![0, 1, 2]);
+        m.add_face(vec![0, 2, 3]);
+        m.set_tangents(vec![[1.0, 0.0, 0.0, 1.0]; 4]);
+
+        m.split_hard_edges();
+
+        // Every face has its own corners now, and the tangent came along
+        // with them.
+        assert_eq!(m.vertex_count(), 6);
+        assert!(m.has_tangents(), "the tangents were lost");
+        assert_eq!(m.tangents.len(), m.positions.len());
+        for tangent in &m.tangents {
+            assert!(
+                (tangent[0] - 1.0).abs() < 1e-6,
+                "a tangent changed on the way: {tangent:?}"
+            );
+            assert!(tangent[3] > 0.0, "the texture turned the other way");
+        }
     }
 
     #[test]

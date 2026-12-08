@@ -13,6 +13,7 @@ alita-theme = { workspace = true }
 alita-engine = { workspace = true }
 alita-scene = { workspace = true }
 alita-ui = { workspace = true }
+serde_json = { workspace = true }
 alita-gpu = { workspace = true }
 alita-compose = { workspace = true }
 eframe = { workspace = true, features = ["wgpu", "accesskit", "wayland", "x11", "default_fonts"] }

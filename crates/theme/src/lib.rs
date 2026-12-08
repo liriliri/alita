@@ -149,6 +149,16 @@ pub struct Tokens {
     pub error: Rgb,
     /// The colour behind the 3D scene.
     pub viewport_background: Rgb,
+    /// The colour of the floor grid.
+    pub grid: Rgb,
+    /// The colour of the x axis.
+    pub axis_x: Rgb,
+    /// The colour of the y axis.
+    pub axis_y: Rgb,
+    /// The colour of the z axis.
+    pub axis_z: Rgb,
+    /// The colour of the outline around what is selected.
+    pub selection: Rgb,
     /// The corner radius of a widget, in points.
     pub radius: u8,
     /// The corner radius of a small widget, in points.
@@ -189,6 +199,11 @@ impl Tokens {
             warning: Rgb::hex(0xe0a458),
             error: Rgb::hex(0xe06c75),
             viewport_background: Rgb::hex(0x0e0f12),
+            grid: Rgb::hex(0x3c414d),
+            axis_x: Rgb::hex(0xd8575f),
+            axis_y: Rgb::hex(0x7fb069),
+            axis_z: Rgb::hex(0x5b8fd6),
+            selection: Rgb::hex(0x9d92ff),
             radius: 4,
             radius_small: 3,
             radius_large: 8,
@@ -209,6 +224,11 @@ impl Tokens {
             warning: Rgb::hex(0xb4791f),
             error: Rgb::hex(0xc0392b),
             viewport_background: Rgb::hex(0x1a1c20),
+            grid: Rgb::hex(0x9aa3b0),
+            axis_x: Rgb::hex(0xd04040),
+            axis_y: Rgb::hex(0x4a9a3c),
+            axis_z: Rgb::hex(0x3a72c8),
+            selection: Rgb::hex(0x8b80ff),
             radius: 4,
             radius_small: 3,
             radius_large: 8,
@@ -229,6 +249,11 @@ impl Tokens {
             warning: Rgb::hex(0xd9a441),
             error: Rgb::hex(0xe05c62),
             viewport_background: Rgb::hex(0x070809),
+            grid: Rgb::hex(0x2b3342),
+            axis_x: Rgb::hex(0xe05c62),
+            axis_y: Rgb::hex(0x74c07a),
+            axis_z: Rgb::hex(0x4ea1ff),
+            selection: Rgb::hex(0x7cc0ff),
             radius: 2,
             radius_small: 2,
             radius_large: 4,

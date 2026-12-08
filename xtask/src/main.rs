@@ -39,9 +39,13 @@ const TABLE: &[(&str, Class)] = &[
     ("theme", Class::Layer(1)),
     // L2: the operations on a document.
     ("ops", Class::Layer(2)),
+    // L2: reading and writing model files.
+    ("gltf", Class::Layer(2)),
     // L3: turning a document into something drawable.
     ("compose", Class::Layer(3)),
     ("gpu", Class::Layer(3)),
+    // L4: the 3D view, and the layers drawn over it.
+    ("canvas", Class::Layer(4)),
     // L5: the session and the commands.
     ("engine", Class::Layer(5)),
     // L6: the user interface.

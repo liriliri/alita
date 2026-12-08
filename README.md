@@ -1,79 +1,160 @@
 # Alita
 
-A 3D modelling program, written in Rust.
+A 3D modelling program in Rust. It works on one model file at a time, glTF or
+GLB: open it, work on it, save it back.
 
-Alita is a desktop application for building and editing polygonal 3D models. It
-follows the architecture of PhotoCraft, the 2D image editor in
-.references/photocraft: a layered workspace where the modelling engine knows
-nothing about the user interface, and everything the program can do is a
-command that both the window and the command line dispatch by id.
+The window is a view, not an editor. It shows the scene, what is selected and
+where the camera is, and nothing in it changes the model: the app is driven
+by an agent, which calls the same commands the command line dispatches.
 
 ## What it does today
 
-- A scene of objects, arranged in a tree, each with a transform and a material.
-- Polygonal meshes that keep their quads, so they stay editable. The renderer
-  triangulates on the way out.
+- A scene of objects in a tree, each with a transform and a material.
+- Polygonal meshes that keep their quads, so they stay editable. The
+  renderer triangulates on the way out.
 - Modelling operations: extrude a face, subdivide, move, turn, scale, rename,
   show and hide.
 - An undo history.
-- A 3D viewport with a ground grid, drawn on the GPU.
+- A canvas: a 3D viewport with a floor grid, the world axes, the cursor and
+  the outline of the selection, drawn over the scene on the GPU.
+- An edit mode: the vertices, edges and faces of one object can be selected,
+  moved and extruded.
+- Model files: glTF and GLB are opened and saved. The toolbar opens a file, a
+  file dropped on the window is opened the same way, and the old specular-
+  glossiness materials are read and turned into metallic-roughness ones.
 - A command line that does everything the window does, and renders a scene to
   a PNG file.
 
-## The window
-
-    +---------------------------------------------------------------+
-    | File  Edit  Object  Mesh  View                                 |
-    +----------------+------------------+-----------------------------+
-    | Outliner       | 3D viewport     | Inspector                   |
-    |                |                 |                             |
-    +----------------+------------------+-----------------------------+
-    | 1 objects - 0 selected - undo 0                                |
-    +---------------------------------------------------------------+
-
-Dragging in the viewport turns the camera around its target, and
-ctrl-dragging moves the selected object across the screen. Cmd+Z undoes,
-Cmd+Shift+Z redoes, Delete removes the selection, F frames it, and Cmd+,
-opens the settings panel.
-
 ## Getting it running
 
-The workspace needs Rust 1.95 or newer; the pinned toolchain is set in
-rust-toolchain.toml.
+Rust 1.95 or newer; the pinned toolchain is in rust-toolchain.toml.
 
     cargo run -p alita
 
-That opens the window. The command line is:
+That opens the window. Give it a model file and it opens that:
+
+    cargo run -p alita -- lamp.glb
+
+## The window
+
+    +----------------------------------------------------------------+
+    | Open…     Save     Save As…     Frame    model.glb             |
+    +----------------------+---------------------------------------+
+    |                                       | Scene                |
+    |                                       |   Cube 1             |
+    |             3D canvas                 |   Sphere 1           |
+    |                                       |                      |
+    |                                       | Selection            |
+    |                                       |   Cube 1             |
+    |                                       |   Position 1 0 0     |
+    |                                       |   Rotation 0 0 0     |
+    +----------------------+---------------------------------------+
+    | 2 objects - 1 selected - undo 0 - Studio Dark                  |
+    +--------------------------------------------------------------+
+
+The toolbar opens a model file, saves it, and puts the camera where the whole
+model can be seen. A model file dropped on the window is opened the same way.
+
+The pointer does four things:
+
+- Dragging in the viewport turns the model the way the mouse goes.
+- Holding the right button drags the canvas sideways.
+- The wheel zooms in towards the point under the pointer, one notch at a
+  time.
+- F frames the selection.
+
+The panel on the right holds the scene, what is selected and the transform of
+what is selected. The line along the bottom says how many objects there are,
+how many are selected, how deep the undo history is and which palette is in
+use.
+
+## The command line
 
     cargo run -p alita-cli -- list
     cargo run -p alita-cli -- run object.add --args '{"shape":"sphere"}'
     cargo run -p alita-cli -- render --output picture.png
 
-## The layering
+`list` says what the commands are:
 
-Every crate sits at a layer, and a crate may only depend on the crates below
-it. The rule is checked by a tool, so it cannot quietly rot:
+    $ alita-cli list
+    {"id":"object.add","label":"Add Object","menu":["Object","Add"],...}
+    {"id":"mesh.extrude","label":"Extrude Face","menu":["Mesh","Extrude"],...}
 
-    cargo run -p xtask -- layers
+`run` runs one of them. Every action the program has has an id like that, so
+anything asked of the window can be asked of the command line too.
 
-    crates/geom      L0   vectors, matrices, bounds, rays
-    crates/mesh      L0   vertices and faces, and the primitives
-    crates/scene     L1   the scene: objects, their tree, their materials
-    crates/theme     L1   the palettes the app is drawn with
-    crates/ops       L2   the modelling operations
-    crates/compose   L3   a scene turned into a plan of things to draw
-    crates/gpu       L3   the wgpu renderer that draws the plan
-    crates/engine    L5   the session, the commands and the history
-    crates/ui        L6   the egui shell
+A picture can be taken with commands run first, the way an agent would work:
 
-The engine sits above the rendering, and the shell above the engine, so the
-modelling rules can be tested with no window and no GPU.
+    cargo run -p alita-cli -- render --output picture.png \
+        --command '{"id":"selection.set","args":{"node":0}}' \
+        --command '{"id":"object.translate","args":{"node":0,"offset":[2,0,0]}}'
+
+## Model files
+
+    cargo run -p alita-cli -- run file.open --args '{"path":"lamp.glb"}'
+    cargo run -p alita-cli -- run file.save --args '{"path":"lamp.glb"}'
+
+The command line can open a file before it runs the commands and write it
+back afterwards, so that the whole edit is one command:
+
+    cargo run -p alita-cli -- run object.translate \
+        --args '{"node":0,"offset":[0,1,0]}' \
+        --file lamp.glb --save lamp.glb
+
+The window watches the file it is showing. When the agent writes to it, the
+window reads it again and shows what is in it now, so the window and the
+agent always look at the same model.
+
+Worth knowing:
+
+- The pictures of a material are drawn. The colour, and the roughness and
+  metallicness, are read with the file, sampled across the mesh, and written
+  back out with it.
+- Shared meshes are not shared. Two objects pointing at one mesh each get
+  their own copy, so editing one does not change the other.
+- A file whose meshes are compressed with Draco is refused, with the reason
+  given, because half a model is worse than none.
+
+## Edit mode
+
+The work is on the objects, or on the elements of one of them. The edit mode
+is the second: the vertices, edges and faces of a single object.
+
+    cargo run -p alita-cli -- run selection.set --args '{"node":0}'
+    cargo run -p alita-cli -- run mesh.mode --args '{"mode":"edit"}'
+    cargo run -p alita-cli -- run mesh.selectFaces --args '{"faces":[1]}'
+    cargo run -p alita-cli -- run mesh.extrudeFaces --args '{"distance":0.5}'
+    cargo run -p alita-cli -- run mesh.moveVertices --args '{"offset":[0,0,1]}'
+
+One kind of element is selected at a time: a vertex, an edge or a face.
+Selecting a face covers its edges and its corners, so moving a face moves
+the shape around it.
+
+The offset of a move is given in world space, because that is how the world
+looks. It is turned into the object's own space, so an object that is turned
+round still moves the way it looks like it should.
+
+The edit mode is part of the history: a move in it is one step of undo, and
+so is coming out of it.
+
+## The canvas
+
+The canvas is the 3D view: the scene, and the layers drawn over it.
+
+    grid        the floor, drawn as a grid that fades out with distance
+    axes        the three world axes, through the origin
+    cursor      the mark that says where the origin is
+    selection   the outline around what is selected
+    edit        the mesh being edited, and the elements that are selected
+
+The overlays are switched with a command:
+
+    cargo run -p alita-cli -- run canvas.setOverlay \
+        --args '{"layer":"grid","visible":false}'
 
 ## Themes
 
-The window is drawn in one of three palettes. View, Theme picks another one
-while the app is running, and the desktop app takes one from the command
-line:
+The window is drawn in one of three palettes, taken from the command line:
 
     cargo run -p alita -- --theme studio-light
 
@@ -83,36 +164,34 @@ line:
 | Studio Light | The same system on light surfaces. |
 | Midnight | Very dark, a cold blue accent, square corners. |
 
-The palette lives in its own crate, below the window and below the renderer,
-so the 3D scene sits in the colour the palette asks for. The command line
-uses the same palettes:
+The command line uses the same palettes:
 
     cargo run -p alita-cli -- render --output picture.png --theme midnight
 
-## Everything is a command
+## What is not here yet
 
-Each user-visible action has a stable id, such as "object.add" or
-"edit.undo". The menus dispatch them, the command line dispatches them, and a
-test can call them directly. There is no way to change the scene from the
-window that the command line cannot do.
+- No transparency. A surface that is not fully opaque is drawn as if it
+  were. A normal map is read, written and used to draw, but there is no way
+  to change one from the app.
+- The texture coordinates cannot be edited by hand. They are read from the
+  file and written back, and the operations that build new geometry carry
+  them over as well as they can, but there is no way to unwrap a mesh.
+- The bones are not moved. A file with a skinned mesh is drawn in the pose
+  the mesh was made in: the weights are in the file, and nothing applies them
+  yet.
+- Shared meshes are not shared. A file with two nodes pointing at one mesh
+  gives each node its own copy, so editing one does not change the other.
+- The edit mode is young. Vertices, edges and faces can be picked, moved and
+  extruded, but there is no sliding an edge along a face, no loop selection,
+  no proportional editing and no way to add a vertex by hand.
+- One material per object. There are no material slots yet, though the mesh
+  has room for them.
+- The grid is drawn, not picked. There is no snapping to the grid.
+- The canvas has no gizmos yet: nothing to grab and move with the mouse,
+  because the mouse does not change the model.
 
-    $ alita-cli list
-    {"id":"object.add","label":"Add Object","menu":["Object","Add"],...}
-    {"id":"mesh.extrude","label":"Extrude Face","menu":["Mesh","Extrude"],...}
+## Working on the code
 
-## How a frame is drawn
-
-The scene is turned into a render plan, which holds the vertices in world
-space and the materials, with no reference back to the scene. The wgpu
-renderer draws that plan into an offscreen texture, and the window shows the
-texture through egui's paint callback. The picture never makes a round trip
-through the CPU.
-
-The offscreen step is not decoration: egui's own render pass carries no depth
-attachment, so a 3D scene drawn straight into it would have no way to hide the
-parts of an object that stand behind other objects.
-
-## Checks
-
-    cargo test --workspace
-    cargo run -p xtask -- layers
+The rules for changing Alita are in [AGENTS.md](AGENTS.md), and the reasoning
+behind the shape of the program is in
+[docs/architecture.md](docs/architecture.md).

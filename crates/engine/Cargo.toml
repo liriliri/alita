@@ -13,6 +13,7 @@ alita-geom = { workspace = true }
 alita-mesh = { workspace = true }
 alita-scene = { workspace = true }
 alita-ops = { workspace = true }
+alita-gltf = { workspace = true }
 alita-compose = { workspace = true }
 glam = { workspace = true }
 serde = { workspace = true }

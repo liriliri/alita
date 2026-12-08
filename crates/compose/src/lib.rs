@@ -9,9 +9,15 @@
 //! Keeping the step separate means the scene never has to know how it is
 //! drawn.
 
+use std::sync::Arc;
+
 use alita_geom::{Mat4, Vec3, Vec4};
-use alita_scene::{NodeId, Scene};
+use alita_mesh::Mesh;
+use alita_scene::{DecodedImage, Material, NodeId, Sampler, Scene};
 use bytemuck::{Pod, Zeroable};
+
+pub mod canvas;
+pub use canvas::{CanvasPlan, CanvasVertex, OverlayFlags, Pass, PassGeometry};
 
 /// A vertex as the GPU sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -23,6 +29,19 @@ pub struct Vertex {
     pub normal: [f32; 3],
     /// The colour.
     pub color: [f32; 4],
+    /// Where the corner sits on the picture of the material.
+    pub uv: [f32; 2],
+    /// How rough the surface is.
+    pub roughness: f32,
+    /// How metallic the surface is.
+    pub metallic: f32,
+    /// How much the picture of the normal changes the surface.
+    pub normal_scale: f32,
+    /// Which way the texture runs across the surface.
+    ///
+    /// The first three numbers are the tangent, and the fourth says which
+    /// way the texture turns.
+    pub tangent: [f32; 4],
 }
 
 /// A material as the GPU sees it.
@@ -119,8 +138,47 @@ pub struct DrawItem {
     pub indices: Vec<u32>,
     /// The material.
     pub material: MaterialParams,
+    /// The pictures of the material.
+    pub textures: MaterialTextures,
     /// Whether the node is selected, so the renderer can draw it differently.
     pub selected: bool,
+}
+
+/// The pictures of a material, as places in the plan's pictures.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MaterialTextures {
+    /// The picture of the colour of the surface.
+    ///
+    /// It is None when the material has no picture, and then the material is
+    /// drawn in its plain colour.
+    pub base_color: Option<usize>,
+    /// The picture of the roughness and the metallicness.
+    pub metallic_roughness: Option<usize>,
+    /// The picture of the normal of the surface.
+    pub normal: Option<usize>,
+}
+
+/// What a picture holds.
+///
+/// A colour picture is gamma encoded, and the GPU turns it into light as it
+/// is read. A picture of numbers is read as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureKind {
+    /// Colour.
+    Colour,
+    /// Numbers, such as the roughness and the metallicness of a surface.
+    Numbers,
+}
+
+/// A picture the frame samples.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanTexture {
+    /// The picture, decoded.
+    pub image: Arc<DecodedImage>,
+    /// How the picture is sampled.
+    pub sampler: Sampler,
+    /// What the picture holds.
+    pub kind: PictureKind,
 }
 
 /// A whole frame's worth of drawing.
@@ -128,6 +186,8 @@ pub struct DrawItem {
 pub struct RenderPlan {
     /// The things to draw, in order.
     pub items: Vec<DrawItem>,
+    /// The pictures the materials sample.
+    pub textures: Vec<PlanTexture>,
     /// The camera the plan was built for.
     pub camera: Camera,
     /// The viewport the plan was built for, in pixels.
@@ -170,6 +230,7 @@ pub fn compose(
 ) -> RenderPlan {
     let mut plan = RenderPlan {
         items: Vec::new(),
+        textures: Vec::new(),
         camera,
         viewport,
         background,
@@ -210,6 +271,12 @@ pub fn compose(
         for tri in triangles {
             let mut face_normal = Vec3::ZERO;
             let mut corners = [Vec3::ZERO; 3];
+
+            // The tangent says which way the texture runs across the
+            // surface, and is the same for the whole triangle.
+            let tangent = tangent_of(&mesh, tri);
+            let tangent_world =
+                normal_matrix.transform_vector3(Vec3::new(tangent[0], tangent[1], tangent[2]));
             for (k, &vi) in tri.iter().enumerate() {
                 let p = mesh.positions[vi as usize];
                 corners[k] = p;
@@ -236,11 +303,25 @@ pub fn compose(
                         node.material.base_color[2],
                         1.0,
                     ],
+                    uv: mesh.uv_of(vi).to_array(),
+                    roughness: node.material.roughness,
+                    metallic: node.material.metallic,
+                    normal_scale: node.material.normal_scale,
+                    tangent: [
+                        tangent_world.x,
+                        tangent_world.y,
+                        tangent_world.z,
+                        tangent[3],
+                    ],
                 });
                 indices.push(base);
                 base += 1;
             }
         }
+
+        // The pictures of the material are put in the plan, and the item
+        // says which ones are its own.
+        let textures = material_textures(&mut plan, &node.material);
 
         plan.items.push(DrawItem {
             name: node.name.clone(),
@@ -253,6 +334,7 @@ pub fn compose(
                 metallic: node.material.metallic,
                 model: model.to_cols_array_2d(),
             },
+            textures,
             selected: selection.contains(&id),
         });
     }
@@ -260,10 +342,112 @@ pub fn compose(
     plan
 }
 
+/// The tangent of a triangle, and which way the texture turns.
+///
+/// A mesh that has tangents of its own is believed. The rest are worked out
+/// from the texture coordinates of the triangle: the tangent points along
+/// the direction in which they grow, and the sign says which way the
+/// texture turns.
+fn tangent_of(mesh: &Mesh, tri: [u32; 3]) -> [f32; 4] {
+    if mesh.has_tangents() {
+        return mesh.tangent_of(tri[0]);
+    }
+    if !mesh.has_uvs() {
+        return [1.0, 0.0, 0.0, 1.0];
+    }
+    let (p0, p1, p2) = (
+        mesh.positions[tri[0] as usize],
+        mesh.positions[tri[1] as usize],
+        mesh.positions[tri[2] as usize],
+    );
+    let (uv0, uv1, uv2) = (
+        mesh.uv_of(tri[0]),
+        mesh.uv_of(tri[1]),
+        mesh.uv_of(tri[2]),
+    );
+    let edge1 = p1 - p0;
+    let edge2 = p2 - p0;
+    let du1 = uv1.x - uv0.x;
+    let dv1 = uv1.y - uv0.y;
+    let du2 = uv2.x - uv0.x;
+    let dv2 = uv2.y - uv0.y;
+    let det = du1 * dv2 - du2 * dv1;
+    if det.abs() < f32::EPSILON {
+        // The texture coordinates say nothing about the shape, so any
+        // direction will do.
+        return [1.0, 0.0, 0.0, 1.0];
+    }
+    let tangent = (edge1 * dv2 - edge2 * dv1) / det;
+    let sign = if det > 0.0 { 1.0 } else { -1.0 };
+    [tangent.x, tangent.y, tangent.z, sign]
+}
+
+/// Where the pictures of a material sit in the plan.
+fn material_textures(plan: &mut RenderPlan, material: &Material) -> MaterialTextures {
+    MaterialTextures {
+        base_color: texture_index(plan, material, PictureKind::Colour),
+        metallic_roughness: texture_index(plan, material, PictureKind::Numbers),
+        normal: normal_index(plan, material),
+    }
+}
+
+/// Where one picture of a material sits in the plan.
+///
+/// The same picture is only put in the plan once, however many materials
+/// use it. A material without a picture, or with one that could not be
+/// decoded, has no place in the plan and is drawn in its plain colour.
+fn texture_index(
+    plan: &mut RenderPlan,
+    material: &Material,
+    kind: PictureKind,
+) -> Option<usize> {
+    let picture = match kind {
+        PictureKind::Colour => material.base_color_texture.as_ref()?,
+        PictureKind::Numbers => material.metallic_roughness_texture.as_ref()?,
+    };
+    picture_index(plan, picture, kind)
+}
+
+/// Where the picture of the normal of a material sits in the plan.
+///
+/// The picture holds numbers, the same as the picture of the roughness, so
+/// it is read the same way.
+fn normal_index(plan: &mut RenderPlan, material: &Material) -> Option<usize> {
+    let picture = material.normal_texture.as_ref()?;
+    picture_index(plan, picture, PictureKind::Numbers)
+}
+
+/// Where one picture sits in the plan.
+fn picture_index(
+    plan: &mut RenderPlan,
+    picture: &alita_scene::MaterialTexture,
+    kind: PictureKind,
+) -> Option<usize> {
+    let image = picture.decoded.as_ref()?;
+    let existing = plan
+        .textures
+        .iter()
+        .position(|t| Arc::ptr_eq(&t.image, image) && t.kind == kind);
+    Some(match existing {
+        Some(index) => index,
+        None => {
+            plan.textures.push(PlanTexture {
+                image: image.clone(),
+                sampler: picture.sampler,
+                kind,
+            });
+            plan.textures.len() - 1
+        }
+    })
+}
+
 /// The colour a surface ends up as, given its material and the light on it.
 ///
 /// This is the reference shading the GPU backend must match, so a frame drawn
-/// on the CPU and one drawn on the GPU look the same.
+/// on the CPU and one drawn on the GPU look the same. The pictures of the
+/// material are multiplied into the colour before the shading, and the
+/// occlusion of the surface scales the ambient light, and this function
+/// does not know about either of them.
 pub fn shade(material: &MaterialParams, normal: Vec3, light_dir: Vec3) -> [f32; 4] {
     // A fixed key light from above and to the left, plus a dim fill.
     let light_dir = light_dir.normalize_or_zero();
@@ -308,35 +492,6 @@ pub fn pack_srgb(linear: [f32; 3]) -> [u8; 4] {
         (linear_to_srgb(linear[2]) * 255.0) as u8,
         255,
     ]
-}
-
-/// A line of the ground grid, as two points.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GridLine {
-    pub from: Vec3,
-    pub to: Vec3,
-}
-
-/// The lines of a ground grid centred on the origin.
-///
-/// The grid fades out with distance so the horizon does not turn into noise.
-pub fn ground_grid(extent: f32, divisions: u32) -> Vec<GridLine> {
-    let divisions = divisions.max(1);
-    let mut lines = Vec::new();
-    let step = extent * 2.0 / divisions as f32;
-
-    for i in 0..=divisions {
-        let t = -extent + i as f32 * step;
-        lines.push(GridLine {
-            from: Vec3::new(-extent, 0.0, t),
-            to: Vec3::new(extent, 0.0, t),
-        });
-        lines.push(GridLine {
-            from: Vec3::new(t, 0.0, -extent),
-            to: Vec3::new(t, 0.0, extent),
-        });
-    }
-    lines
 }
 
 /// A point in the scene where the camera is looking, found by ray casting.
@@ -409,6 +564,161 @@ mod tests {
         let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
         assert_eq!(plan.item_count(), 3);
         assert!(plan.triangle_count() > 0);
+    }
+
+    /// A picture of two by two pixels, decoded.
+    fn a_picture() -> std::sync::Arc<alita_scene::MaterialTexture> {
+        std::sync::Arc::new(alita_scene::MaterialTexture {
+            name: "tex".into(),
+            mime: "image/png".into(),
+            data: std::sync::Arc::new(vec![1, 2, 3, 4]),
+            decoded: Some(std::sync::Arc::new(alita_scene::DecodedImage {
+                width: 2,
+                height: 2,
+                pixels: std::sync::Arc::new(vec![0; 16]),
+            })),
+            sampler: Default::default(),
+        })
+    }
+
+
+    #[test]
+    fn a_material_with_a_picture_puts_the_picture_in_the_plan() {
+        let mut scene = sample_scene();
+        let cube = scene.find_by_name("Cube").expect("cube");
+        scene.node_mut(cube).unwrap().material.base_color_texture = Some(a_picture());
+
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        assert_eq!(plan.textures.len(), 1, "the picture is not in the plan");
+        let item = plan
+            .items
+            .iter()
+            .find(|i| i.node == cube)
+            .expect("the cube is not drawn");
+        assert_eq!(item.textures.base_color, Some(0));
+        assert_eq!(item.textures.metallic_roughness, None);
+    }
+
+    #[test]
+    fn a_material_with_a_picture_of_the_roughness_puts_it_in_the_plan() {
+        let mut scene = sample_scene();
+        let cube = scene.find_by_name("Cube").expect("cube");
+        scene.node_mut(cube).unwrap().material.metallic_roughness_texture =
+            Some(a_picture());
+
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        assert_eq!(plan.textures.len(), 1, "the picture is not in the plan");
+        let item = plan
+            .items
+            .iter()
+            .find(|i| i.node == cube)
+            .expect("the cube is not drawn");
+        assert_eq!(item.textures.metallic_roughness, Some(0));
+        assert_eq!(item.textures.base_color, None);
+        // The picture holds numbers, not colour.
+        assert_eq!(plan.textures[0].kind, PictureKind::Numbers);
+    }
+
+    /// A quad in the plane of the screen, with the texture running along x.
+    fn a_quad() -> Mesh {
+        let mut mesh = Mesh::new();
+        for position in [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(2.0, 2.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        ] {
+            mesh.add_vertex(position);
+        }
+        mesh.set_uvs(vec![
+            alita_geom::Vec2::new(0.0, 0.0),
+            alita_geom::Vec2::new(1.0, 0.0),
+            alita_geom::Vec2::new(1.0, 1.0),
+            alita_geom::Vec2::new(0.0, 1.0),
+        ]);
+        mesh.add_face(vec![0, 1, 2, 3]);
+        mesh
+    }
+
+    #[test]
+    fn a_material_with_a_picture_of_the_normal_puts_it_in_the_plan() {
+        let mut scene = sample_scene();
+        let cube = scene.find_by_name("Cube").expect("cube");
+        scene.node_mut(cube).unwrap().material.normal_texture = Some(a_picture());
+
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        assert_eq!(plan.textures.len(), 1, "the picture is not in the plan");
+        let item = plan
+            .items
+            .iter()
+            .find(|i| i.node == cube)
+            .expect("the cube is not drawn");
+        assert_eq!(item.textures.normal, Some(0));
+        assert_eq!(item.textures.base_color, None);
+        // The picture of the normal holds numbers, not colour, so it is
+        // read the way it is written.
+        assert_eq!(plan.textures[0].kind, PictureKind::Numbers);
+    }
+
+    #[test]
+    fn the_tangent_follows_the_texture_coordinates() {
+        let mut scene = Scene::new();
+        scene.add_mesh("Quad", a_quad(), None);
+
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        let item = plan.items.first().expect("nothing was drawn");
+        let tangent = item.vertices[0].tangent;
+        // The texture runs along x, so the tangent points along x as well.
+        assert!(
+            tangent[0] > 0.9,
+            "the tangent points the wrong way: {tangent:?}"
+        );
+        assert!(
+            tangent[1].abs() < 1e-4 && tangent[2].abs() < 1e-4,
+            "the tangent runs off the surface: {tangent:?}"
+        );
+        // The texture turns the same way over the whole face.
+        assert!(tangent[3] > 0.0, "the texture turned the other way");
+    }
+
+    #[test]
+    fn the_tangent_of_the_mesh_is_believed() {
+        let mut mesh = a_quad();
+        mesh.set_tangents(vec![[0.0, 1.0, 0.0, -1.0]; 4]);
+        let mut scene = Scene::new();
+        scene.add_mesh("Quad", mesh, None);
+
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        let item = plan.items.first().expect("nothing was drawn");
+        let tangent = item.vertices[0].tangent;
+        // The mesh says the texture runs along y and turns the other way,
+        // and that is what the plan has to say.
+        assert!(
+            tangent[1] > 0.9 && tangent[0].abs() < 1e-4,
+            "the tangent of the mesh was not used: {tangent:?}"
+        );
+        assert!(tangent[3] < 0.0, "the texture turned the other way");
+    }
+
+    #[test]
+    fn a_picture_used_twice_is_only_in_the_plan_once() {
+        let mut scene = sample_scene();
+        let cube = scene.find_by_name("Cube").expect("cube");
+        let sphere = scene.find_by_name("Sphere").expect("sphere");
+        let picture = a_picture();
+        scene.node_mut(cube).unwrap().material.base_color_texture = Some(picture.clone());
+        scene.node_mut(sphere).unwrap().material.base_color_texture = Some(picture);
+
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        assert_eq!(plan.textures.len(), 1, "the picture is in the plan twice");
+    }
+
+    #[test]
+    fn a_material_without_a_picture_has_none_in_the_plan() {
+        let scene = sample_scene();
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        assert!(plan.textures.is_empty());
+        assert!(plan.items.iter().all(|i| i.textures.base_color.is_none()));
     }
 
     #[test]
@@ -484,13 +794,6 @@ mod tests {
         let scene = default_scene();
         let ray = alita_geom::Ray::new(Vec3::new(100.0, 100.0, 10.0), Vec3::new(0.0, 0.0, -1.0));
         assert!(pick(&scene, &ray, &[]).is_none());
-    }
-
-    #[test]
-    fn the_grid_has_the_expected_number_of_lines() {
-        let lines = ground_grid(10.0, 10);
-        // Two lines per division, plus the edges.
-        assert_eq!(lines.len(), 22);
     }
 
     #[test]

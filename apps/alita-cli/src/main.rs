@@ -37,6 +37,12 @@ enum Command {
         /// The command's arguments, as JSON.
         #[arg(long, default_value = "{}")]
         args: String,
+        /// The model file to work on.
+        #[arg(long)]
+        file: Option<String>,
+        /// Where to write the model file back to.
+        #[arg(long)]
+        save: Option<String>,
     },
     /// Show what the scene holds.
     Scene,
@@ -57,12 +63,24 @@ enum Command {
         /// The theme to draw with: studio-dark, studio-light or midnight.
         #[arg(long, default_value = "studio-dark")]
         theme: String,
+        /// The model file to work on.
+        #[arg(long)]
+        file: Option<String>,
+        /// Where to write the model file back to.
+        #[arg(long)]
+        save: Option<String>,
     },
     /// Start a script of commands, one per line, each a JSON object with an
     /// "id" and its "args".
     Script {
         /// The file to read. "-" reads the standard input.
         path: String,
+        /// The model file to work on.
+        #[arg(long)]
+        file: Option<String>,
+        /// Where to write the model file back to.
+        #[arg(long)]
+        save: Option<String>,
     },
 }
 
@@ -80,10 +98,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             print_commands(&registry, Some(&path));
             Ok(())
         }
-        Some(Command::Run { id, args }) => {
+        Some(Command::Run {
+            id,
+            args,
+            file,
+            save,
+        }) => {
             let mut session = Session::new();
+            open_document(&mut session, &registry, file.as_deref())?;
             let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
             let result = dispatch(&mut session, &registry, &id, &args)?;
+            save_document(&mut session, &registry, save.as_deref())?;
             let summary = session.summary();
             println!(
                 "{}",
@@ -105,18 +130,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             height,
             command,
             theme,
+            file,
+            save,
         }) => {
             let theme = Theme::from_name(&theme)
                 .ok_or_else(|| std::io::Error::other(format!("unknown theme '{theme}'")))?;
             let mut session = Session::new();
+            open_document(&mut session, &registry, file.as_deref())?;
             for line in &command {
                 run_script_line(&mut session, &registry, line)?;
             }
+            save_document(&mut session, &registry, save.as_deref())?;
             render(&session, &output, width, height, theme)?;
             Ok(())
         }
-        Some(Command::Script { path }) => {
+        Some(Command::Script {
+            path,
+            file,
+            save,
+        }) => {
             let mut session = Session::new();
+            open_document(&mut session, &registry, file.as_deref())?;
             let text = if path == "-" {
                 std::io::read_to_string(std::io::stdin())?
             } else {
@@ -129,10 +163,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 run_script_line(&mut session, &registry, line)?;
             }
+            save_document(&mut session, &registry, save.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&session.summary())?);
             Ok(())
         }
     }
+}
+
+/// Open the model file, if there is one.
+///
+/// The file is opened before the commands run, so a command works on what is
+/// in the file.
+fn open_document(
+    session: &mut Session,
+    registry: &Registry,
+    path: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    dispatch(session, registry, "file.open", &serde_json::json!({"path": path}))?;
+    Ok(())
+}
+
+/// Write the model file back, if there is somewhere to write it.
+fn save_document(
+    session: &mut Session,
+    registry: &Registry,
+    path: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    dispatch(session, registry, "file.save", &serde_json::json!({"path": path}))?;
+    Ok(())
 }
 
 /// Print the commands, one per line, as JSON.
@@ -200,8 +264,23 @@ fn render(
         theme.tokens().viewport_background.normalized(),
     );
 
+    // The canvas is drawn over the scene, so the command line gives the
+    // same picture as the window.
+    let tokens = theme.tokens();
+    let mut canvas = alita_canvas::Canvas::new();
+    let state = alita_canvas::CanvasState {
+        scene: &session.scene,
+        camera: &session.camera,
+        viewport: [width, height],
+        selection: &session.selection,
+        tokens: &tokens,
+        flags: session.overlays,
+        edit: session.edit.as_ref(),
+    };
+    let canvas_plan = canvas.build(&state);
+
     let mut renderer = Renderer::new(width, height)?;
-    let pixels = renderer.render_to_rgba(&plan)?;
+    let pixels = renderer.render_to_rgba(&plan, &canvas_plan)?;
 
     write_png(output, width, height, &pixels)?;
     println!(
@@ -220,101 +299,10 @@ fn write_png(
     height: u32,
     pixels: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // A PNG is a series of chunks, each with a length, a type and its data,
-    // followed by a CRC. The image data is compressed with zlib.
-    let mut raw = Vec::with_capacity((height * (width * 4 + 1)) as usize);
-    for row in 0..height {
-        // Every row starts with a filter byte. Zero means no filtering.
-        raw.push(0);
-        let start = (row * width * 4) as usize;
-        let end = start + (width * 4) as usize;
-        raw.extend_from_slice(&pixels[start..end]);
-    }
-
-    let mut png = Vec::new();
-    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
-
-    // The header: the image's size and its colour type.
-    let mut header = Vec::new();
-    header.extend_from_slice(&width.to_be_bytes());
-    header.extend_from_slice(&height.to_be_bytes());
-    header.push(8); // The bit depth.
-    header.push(6); // The colour type: RGBA.
-    header.push(0); // The compression method.
-    header.push(0); // The filter method.
-    header.push(0); // The interlace method.
-    write_chunk(&mut png, b"IHDR", &header);
-
-    // The image data.
-    write_chunk(&mut png, b"IDAT", &zlib_store(&raw));
-    // The end of the file.
-    write_chunk(&mut png, b"IEND", &[]);
-
-    std::fs::write(path, png)?;
+    let picture = image::RgbaImage::from_raw(width, height, pixels.to_vec())
+        .ok_or("the pixels do not make an image")?;
+    picture.save(path)?;
     Ok(())
-}
-
-/// Write one PNG chunk: its length, its type, its data and its CRC.
-fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-
-    let mut crc_input = Vec::with_capacity(4 + data.len());
-    crc_input.extend_from_slice(kind);
-    crc_input.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
-}
-
-/// Wrap the data in a zlib stream that stores it without compressing.
-///
-/// PNG readers accept a stored deflate block, and writing one here keeps the
-/// file free of a compression dependency.
-fn zlib_store(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + data.len() / 65535 * 5 + 11);
-    // The zlib header: deflate, a 32k window, no dictionary, the default
-    // compression level, and a check bit.
-    out.extend_from_slice(&[0x78, 0x01]);
-
-    if data.is_empty() {
-        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
-        return out;
-    }
-
-    // The deflate blocks: each holds up to 65535 bytes.
-    let mut offset = 0;
-    while offset < data.len() {
-        let take = (data.len() - offset).min(65535);
-        let last = offset + take >= data.len();
-        out.push(if last { 1 } else { 0 });
-        out.extend_from_slice(&(take as u16).to_le_bytes());
-        out.extend_from_slice(&(!(take as u16)).to_le_bytes());
-        out.extend_from_slice(&data[offset..offset + take]);
-        offset += take;
-    }
-
-    // The Adler-32 checksum of the uncompressed data.
-    let mut a: u32 = 1;
-    let mut b: u32 = 0;
-    for byte in data {
-        a = (a + *byte as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
-    out
-}
-
-/// The CRC-32 of some bytes, as PNG defines it.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for byte in data {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
 }
 
 /// The nodes of a scene, for the summary.
@@ -331,27 +319,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_png_starts_with_its_signature() {
-        let mut png = Vec::new();
-        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
-        write_chunk(&mut png, b"IEND", &[]);
-        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
-        // The file ends with the IEND chunk.
-        assert!(png.ends_with(&[0xae, 0x42, 0x60, 0x82]));
+    fn a_written_picture_is_a_png_that_can_be_read_back() {
+        let path = std::env::temp_dir().join(format!("alita-cli-{}.png", std::process::id()));
+        // Two by two pixels, in the order a PNG file stores them.
+        let pixels: Vec<u8> = (0..16).map(|i| (i * 16) as u8).collect();
+        write_png(path.to_str().expect("path"), 2, 2, &pixels).expect("should write");
+
+        let back = image::open(&path).expect("the picture should be readable");
+        assert_eq!(back.width(), 2);
+        assert_eq!(back.height(), 2);
+        assert_eq!(
+            back.to_rgba8().as_raw(),
+            &pixels,
+            "the pixels changed on the way"
+        );
+        std::fs::remove_file(&path).ok();
     }
 
-    #[test]
-    fn the_crc_matches_the_known_value() {
-        // The CRC of "IEND" is a fixed value every PNG reader relies on.
-        assert_eq!(crc32(b"IEND"), 0xae42_6082);
-    }
-
-    #[test]
-    fn a_stored_zlib_stream_has_the_right_header() {
-        let stream = zlib_store(b"hello");
-        assert_eq!(stream[0], 0x78);
-        assert_eq!(stream[1], 0x01);
-    }
 
     #[test]
     fn a_script_line_can_be_just_an_id() {

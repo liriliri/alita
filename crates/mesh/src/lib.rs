@@ -287,6 +287,58 @@ impl Mesh {
         self.normals.clear();
     }
 
+    /// The edges that draw the outline of the mesh.
+    ///
+    /// `towards` says, for each face, whether that face faces the eye.
+    /// An edge is on the outline when the faces that share it face
+    /// different ways: one of them towards the eye and the other away
+    /// from it. Those are the edges that separate the shape of the mesh
+    /// from what is behind it, which is what an outline is.
+    ///
+    /// An edge that only one face uses is on the outline as well, when
+    /// that face is towards the eye, because the mesh ends there.
+    ///
+    /// Which way a face faces is a question about the view rather than
+    /// about the mesh, so the caller says which way each face points.
+    pub fn silhouette_edges(&self, towards: impl Fn(usize) -> bool) -> Vec<(u32, u32)> {
+        // The faces beside each edge, matched by where the edge is.
+        let mut beside: BTreeMap<EdgeKey, (Vec<usize>, (u32, u32))> = BTreeMap::new();
+        for (index, face) in self.faces.iter().enumerate() {
+            let n = face.indices.len();
+            for i in 0..n {
+                let a = face.indices[i];
+                let b = face.indices[(i + 1) % n];
+                if a == b {
+                    continue;
+                }
+                let (Some(&pa), Some(&pb)) = (
+                    self.positions.get(a as usize),
+                    self.positions.get(b as usize),
+                ) else {
+                    continue;
+                };
+                let entry = beside
+                    .entry(edge_key(pa, pb))
+                    .or_insert_with(|| (Vec::new(), (a, b)));
+                entry.0.push(index);
+            }
+        }
+
+        // An edge is on the outline when the faces beside it face
+        // different ways. An edge with only one face beside it is on the
+        // outline when that face is towards the eye.
+        let mut out = Vec::new();
+        for (faces, edge) in beside.into_values() {
+            let front = faces.iter().filter(|&&f| towards(f)).count();
+            let back = faces.len() - front;
+            let on_outline = (front > 0 && back > 0) || (faces.len() == 1 && front == 1);
+            if on_outline {
+                out.push(edge);
+            }
+        }
+        out
+    }
+
     /// The edges of the mesh, each as an ordered pair of vertex indices.
     ///
     /// Each edge appears once, even when two faces share it.
@@ -329,6 +381,28 @@ impl Mesh {
     pub fn triangle_count(&self) -> usize {
         self.triangles().len()
     }
+}
+
+/// A key that identifies an edge by where its ends are.
+///
+/// A mesh with hard edges has its corners split, so two faces that share
+/// an edge hold separate vertices at the same place. The key is what
+/// finds the neighbour either way.
+pub type EdgeKey = ([i32; 3], [i32; 3]);
+
+/// A key identifying an edge by where its ends are, whatever their indices.
+///
+/// Positions are quantised so that points that are the same to within a
+/// fraction of a millimetre hash to the same key.
+pub fn edge_key(a: Vec3, b: Vec3) -> EdgeKey {
+    let q = |p: Vec3| -> [i32; 3] {
+        let p = (p * 100_000.0).round();
+        [p.x as i32, p.y as i32, p.z as i32]
+    };
+    let (ka, kb) = (q(a), q(b));
+    // Put the key in a fixed order so the same edge always hashes the same way.
+    let ka_is_greater = ka > kb;
+    if ka_is_greater { (kb, ka) } else { (ka, kb) }
 }
 
 /// The normal of a polygon, by Newell's method.
@@ -623,6 +697,65 @@ mod tests {
         // of the picture.
         assert!((mesh.uv_of(0) - Vec2::new(0.0, 0.0)).length() < 1e-6);
         assert!((mesh.uv_of(2) - Vec2::new(1.0, 1.0)).length() < 1e-6);
+    }
+
+    /// A point, as a key, so that two points at the same place are one.
+    fn point_key(p: Vec3) -> [i32; 3] {
+        let q = (p * 100_000.0).round();
+        [q.x as i32, q.y as i32, q.z as i32]
+    }
+
+    /// Which way each face of a cube points, seen from the eye.
+    fn facing_cube(m: &Mesh, eye: Vec3) -> impl Fn(usize) -> bool {
+        move |face: usize| {
+            let (Some(normal), Some(centre)) = (m.face_normal(face), m.face_center(face)) else {
+                return false;
+            };
+            normal.dot(eye - centre) > 0.0
+        }
+    }
+
+    #[test]
+    fn the_outline_of_a_closed_shape_is_a_closed_loop() {
+        let m = cube(2.0);
+        let outline = m.silhouette_edges(facing_cube(&m, Vec3::new(6.0, 5.0, 7.0)));
+        assert!(!outline.is_empty(), "the cube has no outline");
+
+        // The outline goes around the shape, so every point of it is where
+        // two of its edges meet.
+        let mut uses: BTreeMap<[i32; 3], usize> = BTreeMap::new();
+        for (a, b) in &outline {
+            for index in [a, b] {
+                let p = m.positions[*index as usize];
+                *uses.entry(point_key(p)).or_insert(0) += 1;
+            }
+        }
+        for (point, count) in uses {
+            assert_eq!(count, 2, "the outline is not closed at {point:?}");
+        }
+    }
+
+    #[test]
+    fn the_outline_is_not_the_whole_wireframe() {
+        let m = cube(2.0);
+        let outline = m.silhouette_edges(facing_cube(&m, Vec3::new(6.0, 5.0, 7.0)));
+        assert!(
+            outline.len() < m.edges().len(),
+            "the outline is the whole wireframe: {} of {} edges",
+            outline.len(),
+            m.edges().len()
+        );
+    }
+
+    #[test]
+    fn the_outline_moves_when_the_eye_moves() {
+        let m = cube(2.0);
+        let front = m.silhouette_edges(facing_cube(&m, Vec3::new(0.0, 0.0, 10.0)));
+        let back = m.silhouette_edges(facing_cube(&m, Vec3::new(0.0, 0.0, -10.0)));
+        assert!(
+            front != back,
+            "the outline is the same from both sides of the cube"
+        );
     }
 
     #[test]

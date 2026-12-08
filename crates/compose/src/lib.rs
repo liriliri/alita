@@ -17,7 +17,7 @@ use alita_scene::{DecodedImage, Material, NodeId, Sampler, Scene};
 use bytemuck::{Pod, Zeroable};
 
 pub mod canvas;
-pub use canvas::{CanvasPlan, CanvasVertex, OverlayFlags, Pass, PassGeometry};
+pub use canvas::{CanvasLine, CanvasPlan, CanvasVertex, OverlayFlags, Pass, PassGeometry};
 
 /// A vertex as the GPU sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -119,8 +119,13 @@ impl Camera {
     /// turns a click into a ray for picking.
     pub fn ray_through(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> alita_geom::Ray {
         let inverse = self.view_projection(aspect).inverse();
-        let near = inverse.transform_point3(Vec3::new(ndc_x, ndc_y, 0.0));
-        let far = inverse.transform_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+        // The inverse of a projection is a projective transform, so the
+        // points have to be put back through the perspective divide. A
+        // plain point transform leaves the w in and puts every ray on the
+        // axis of the camera, which is how a click on the corner of the
+        // picture ends up hitting the model in the middle of it.
+        let near = inverse.project_point3(Vec3::new(ndc_x, ndc_y, 0.0));
+        let far = inverse.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
         alita_geom::Ray::new(near, far - near)
     }
 }
@@ -142,6 +147,12 @@ pub struct DrawItem {
     pub textures: MaterialTextures,
     /// Whether the node is selected, so the renderer can draw it differently.
     pub selected: bool,
+    /// The edges of the mesh, as lines, for the wireframe shading.
+    ///
+    /// They are the lines of the canvas: a segment in the world, with the
+    /// colour and the width of the line, because a wireframe is a set of
+    /// lines and not a set of surfaces.
+    pub edges: Vec<CanvasLine>,
 }
 
 /// The pictures of a material, as places in the plan's pictures.
@@ -181,6 +192,88 @@ pub struct PlanTexture {
     pub kind: PictureKind,
 }
 
+/// How the scene is shaded in the viewport.
+///
+/// The three ways are the ones Blender has: the edges of the meshes, the
+/// surfaces in the colour of their materials, and the surfaces with the
+/// pictures of their materials.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShadingMode {
+    /// The edges of the meshes, and nothing else.
+    Wireframe,
+    /// The surfaces in the colour of their materials, without the pictures.
+    Solid,
+    /// The surfaces with the pictures of their materials.
+    #[default]
+    Material,
+}
+
+impl ShadingMode {
+    /// Every mode, in the order they are shown.
+    pub const ALL: [ShadingMode; 3] = [
+        ShadingMode::Wireframe,
+        ShadingMode::Solid,
+        ShadingMode::Material,
+    ];
+
+    /// The name of the mode, as the command line writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            ShadingMode::Wireframe => "wireframe",
+            ShadingMode::Solid => "solid",
+            ShadingMode::Material => "material",
+        }
+    }
+
+    /// The mode with that name, if there is one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        ShadingMode::ALL.into_iter().find(|mode| mode.name() == name)
+    }
+
+    /// The name shown on the button that picks the mode.
+    pub fn label(self) -> &'static str {
+        match self {
+            ShadingMode::Wireframe => "Wireframe",
+            ShadingMode::Solid => "Solid",
+            ShadingMode::Material => "Material",
+        }
+    }
+}
+
+/// How the scene is to be drawn.
+///
+/// The mode says how the surfaces are drawn, and the colours are the ones
+/// around them: the colour behind the scene and the colour of the
+/// wireframe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shading {
+    /// The mode the surfaces are drawn in.
+    pub mode: ShadingMode,
+    /// The colour behind everything.
+    pub background: [f32; 3],
+    /// The colour the wireframe is drawn in.
+    ///
+    /// It is the colour of a line on the screen, so it is in the space the
+    /// theme writes.
+    pub wireframe: [f32; 3],
+    /// The colour the wireframe of a selected object is drawn in.
+    ///
+    /// It is the colour of a line on the screen, so it is in the space
+    /// the theme writes.
+    pub selected: [f32; 3],
+}
+
+impl Default for Shading {
+    fn default() -> Self {
+        Self {
+            mode: ShadingMode::default(),
+            background: [0.0; 3],
+            wireframe: [1.0; 3],
+            selected: [1.0; 3],
+        }
+    }
+}
+
 /// A whole frame's worth of drawing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RenderPlan {
@@ -194,6 +287,8 @@ pub struct RenderPlan {
     pub viewport: [u32; 2],
     /// The colour behind everything, as linear RGB.
     pub background: [f32; 3],
+    /// The mode the scene was drawn in.
+    pub shading: ShadingMode,
 }
 
 impl RenderPlan {
@@ -218,22 +313,23 @@ impl RenderPlan {
 /// Nodes that are hidden, that have no mesh, or that are not drawable are
 /// skipped. Selected nodes are flagged so the renderer can outline them.
 ///
-/// The background is the colour behind everything. It is given rather than
-/// decided here, because the colour is a matter of the theme and not of the
-/// scene.
+/// The shading says how the scene is to be drawn: the mode, and the
+/// colours around it. They are given rather than decided here, because they
+/// are a matter of the theme and not of the scene.
 pub fn compose(
     scene: &Scene,
     camera: Camera,
     viewport: [u32; 2],
     selection: &[NodeId],
-    background: [f32; 3],
+    shading: Shading,
 ) -> RenderPlan {
     let mut plan = RenderPlan {
         items: Vec::new(),
         textures: Vec::new(),
         camera,
         viewport,
-        background,
+        background: shading.background,
+        shading: shading.mode,
     };
 
     for id in scene.ids() {
@@ -255,6 +351,41 @@ pub fn compose(
         let mut mesh = mesh.clone();
         if mesh.normals.len() != mesh.positions.len() {
             mesh.compute_normals();
+        }
+
+        let material = MaterialParams {
+            base_color: node.material.base_color,
+            roughness: node.material.roughness,
+            metallic: node.material.metallic,
+            model: model.to_cols_array_2d(),
+        };
+
+        // The wireframe is the edges of the mesh, and there are no
+        // surfaces to draw.
+        if shading.mode == ShadingMode::Wireframe {
+            // The wire of a selected object is in the selection colour,
+            // so that it is clear which object is selected. This is what
+            // Blender does in its wireframe shading.
+            let colour = if selection.contains(&id) {
+                shading.selected
+            } else {
+                shading.wireframe
+            };
+            let edges = wireframe_edges(&mesh, &model, colour);
+            if edges.is_empty() {
+                continue;
+            }
+            plan.items.push(DrawItem {
+                name: node.name.clone(),
+                node: id,
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                material,
+                textures: MaterialTextures::default(),
+                selected: selection.contains(&id),
+                edges,
+            });
+            continue;
         }
 
         let triangles = mesh.triangles();
@@ -320,26 +451,60 @@ pub fn compose(
         }
 
         // The pictures of the material are put in the plan, and the item
-        // says which ones are its own.
-        let textures = material_textures(&mut plan, &node.material);
+        // says which ones are its own. The solid shading leaves them out:
+        // a solid surface is the colour of its material and nothing else.
+        let textures = if shading.mode == ShadingMode::Material {
+            material_textures(&mut plan, &node.material)
+        } else {
+            MaterialTextures::default()
+        };
 
         plan.items.push(DrawItem {
             name: node.name.clone(),
             node: id,
             vertices,
             indices,
-            material: MaterialParams {
-                base_color: node.material.base_color,
-                roughness: node.material.roughness,
-                metallic: node.material.metallic,
-                model: model.to_cols_array_2d(),
-            },
+            material,
             textures,
             selected: selection.contains(&id),
+            edges: Vec::new(),
         });
     }
 
     plan
+}
+
+/// How wide the wireframe is on the screen, in pixels.
+///
+/// The wire is thin: it is a drawing of the shape, not a highlight of it.
+/// It is a little over a pixel, so that it does not break up where it runs
+/// diagonally.
+const WIREFRAME_WIDTH: f32 = 1.5;
+
+/// The edges of a mesh, as lines in world space.
+///
+/// They are the lines of the wireframe, and they carry the colour of the
+/// wireframe rather than the colour of the material, because a wireframe
+/// is a set of lines and not a set of surfaces.
+fn wireframe_edges(mesh: &Mesh, model: &Mat4, colour: [f32; 3]) -> Vec<CanvasLine> {
+    let mut out = Vec::new();
+    for (a, b) in mesh.edges() {
+        let (Some(&start), Some(&end)) = (
+            mesh.positions.get(a as usize),
+            mesh.positions.get(b as usize),
+        ) else {
+            continue;
+        };
+        let start = model.transform_point3(start);
+        let end = model.transform_point3(end);
+        out.push(CanvasLine {
+            start: start.to_array(),
+            end: end.to_array(),
+            color: [colour[0], colour[1], colour[2], 1.0],
+            width: WIREFRAME_WIDTH,
+        });
+    }
+    out
 }
 
 /// The tangent of a triangle, and which way the texture turns.
@@ -526,9 +691,15 @@ pub fn pick(
             let b = mesh.positions[tri[1] as usize];
             let c = mesh.positions[tri[2] as usize];
             if let Some(hit) = alita_geom::ray_triangle(&local, a, b, c) {
-                let distance = hit.distance;
+                // The distance along the ray is in the mesh's own space,
+                // and the meshes are not all the same size, so the hit is
+                // put back into the world before the distances are
+                // compared. Otherwise a small mesh looks nearer than a big
+                // one that is really in front of it.
+                let point = world.transform_point(hit.point);
+                let distance = point.distance(ray.origin);
                 if best.as_ref().is_none_or(|(_, _, d)| distance < *d) {
-                    best = Some((id, world.transform_point(hit.point), distance));
+                    best = Some((id, point, distance));
                 }
             }
         }
@@ -546,22 +717,26 @@ pub fn transformed(position: Vec3, model: &Mat4) -> Vec4 {
 mod tests {
     use super::*;
 
-    /// The background the tests draw behind the scene.
+    /// How the tests draw the scene.
     ///
-    /// It is the one the default theme asks for, so the colour the app
-    /// shows and the colour the tests draw are the same colour.
-    fn background() -> [f32; 3] {
-        alita_theme::Theme::StudioDark
-            .tokens()
-            .viewport_background
-            .normalized()
+    /// The colours are the ones the default theme asks for, so the colour
+    /// the app shows and the colour the tests draw are the same colour.
+    fn shading(mode: ShadingMode) -> Shading {
+        let tokens = alita_theme::Theme::StudioDark.tokens();
+        Shading {
+            mode,
+            background: tokens.viewport_background.normalized(),
+            wireframe: tokens.wireframe.normalized(),
+            selected: tokens.selection.normalized(),
+        }
     }
+    use alita_geom::Transform;
     use alita_scene::{default_scene, sample_scene};
 
     #[test]
     fn composing_draws_every_visible_mesh() {
         let scene = sample_scene();
-        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
         assert_eq!(plan.item_count(), 3);
         assert!(plan.triangle_count() > 0);
     }
@@ -588,7 +763,7 @@ mod tests {
         let cube = scene.find_by_name("Cube").expect("cube");
         scene.node_mut(cube).unwrap().material.base_color_texture = Some(a_picture());
 
-        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
         assert_eq!(plan.textures.len(), 1, "the picture is not in the plan");
         let item = plan
             .items
@@ -606,7 +781,7 @@ mod tests {
         scene.node_mut(cube).unwrap().material.metallic_roughness_texture =
             Some(a_picture());
 
-        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
         assert_eq!(plan.textures.len(), 1, "the picture is not in the plan");
         let item = plan
             .items
@@ -617,6 +792,99 @@ mod tests {
         assert_eq!(item.textures.base_color, None);
         // The picture holds numbers, not colour.
         assert_eq!(plan.textures[0].kind, PictureKind::Numbers);
+    }
+
+    #[test]
+    fn a_pick_takes_the_object_that_is_nearest_in_the_world() {
+        let mut scene = Scene::new();
+
+        // A small cube in front and a big one behind it.
+        let near = scene.add_mesh("Near", alita_mesh::cube(2.0), None);
+        scene.set_transform(
+            near,
+            Transform {
+                translation: Vec3::ZERO,
+                rotation: alita_geom::Quat::IDENTITY,
+                scale: Vec3::splat(0.01),
+            },
+        );
+        let far = scene.add_mesh("Far", alita_mesh::cube(2.0), None);
+        scene.set_transform(
+            far,
+            Transform {
+                translation: Vec3::new(0.0, 0.0, -5.0),
+                rotation: alita_geom::Quat::IDENTITY,
+                scale: Vec3::splat(1.0),
+            },
+        );
+
+        // A ray from in front of them, straight down the middle.
+        let ray = alita_geom::Ray::new(Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, -1.0));
+        let (id, _) = pick(&scene, &ray, &[]).expect("should hit something");
+
+        // The small one is in front, so it is the one that is picked.
+        assert_eq!(id, near, "the object behind was picked");
+    }
+
+    #[test]
+    fn the_wireframe_is_the_edges_of_the_meshes() {
+        let scene = sample_scene();
+        let plan = compose(
+            &scene,
+            Camera::default(),
+            [800, 600],
+            &[],
+            shading(ShadingMode::Wireframe),
+        );
+
+        // A wireframe has no surfaces.
+        assert_eq!(plan.triangle_count(), 0);
+
+        // It has the edges of the meshes, one line for each edge.
+        let lines: usize = plan.items.iter().map(|item| item.edges.len()).sum();
+        assert!(lines > 0, "the wireframe is empty");
+        let edges: usize = scene
+            .ids()
+            .filter_map(|id| scene.node(id))
+            .filter_map(|node| node.mesh.as_ref())
+            .map(|mesh| mesh.edges().len())
+            .sum();
+        assert_eq!(lines, edges, "the wireframe is not the edges of the meshes");
+    }
+
+    #[test]
+    fn the_solid_shading_leaves_the_pictures_out() {
+        let mut scene = sample_scene();
+        let cube = scene.find_by_name("Cube").expect("cube");
+        scene.node_mut(cube).unwrap().material.base_color_texture = Some(a_picture());
+
+        let solid = compose(
+            &scene,
+            Camera::default(),
+            [800, 600],
+            &[],
+            shading(ShadingMode::Solid),
+        );
+        let material = compose(
+            &scene,
+            Camera::default(),
+            [800, 600],
+            &[],
+            shading(ShadingMode::Material),
+        );
+
+        assert!(solid.textures.is_empty(), "the solid shading has pictures");
+        assert_eq!(material.textures.len(), 1, "the picture is not in the plan");
+        // The surfaces are still there in both.
+        assert_eq!(solid.triangle_count(), material.triangle_count());
+    }
+
+    #[test]
+    fn a_shading_mode_is_found_by_its_name() {
+        for mode in ShadingMode::ALL {
+            assert_eq!(ShadingMode::from_name(mode.name()), Some(mode));
+        }
+        assert_eq!(ShadingMode::from_name("nonsense"), None);
     }
 
     /// A quad in the plane of the screen, with the texture running along x.
@@ -646,7 +914,7 @@ mod tests {
         let cube = scene.find_by_name("Cube").expect("cube");
         scene.node_mut(cube).unwrap().material.normal_texture = Some(a_picture());
 
-        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
         assert_eq!(plan.textures.len(), 1, "the picture is not in the plan");
         let item = plan
             .items
@@ -665,7 +933,7 @@ mod tests {
         let mut scene = Scene::new();
         scene.add_mesh("Quad", a_quad(), None);
 
-        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
         let item = plan.items.first().expect("nothing was drawn");
         let tangent = item.vertices[0].tangent;
         // The texture runs along x, so the tangent points along x as well.
@@ -688,7 +956,7 @@ mod tests {
         let mut scene = Scene::new();
         scene.add_mesh("Quad", mesh, None);
 
-        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
         let item = plan.items.first().expect("nothing was drawn");
         let tangent = item.vertices[0].tangent;
         // The mesh says the texture runs along y and turns the other way,
@@ -709,14 +977,14 @@ mod tests {
         scene.node_mut(cube).unwrap().material.base_color_texture = Some(picture.clone());
         scene.node_mut(sphere).unwrap().material.base_color_texture = Some(picture);
 
-        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
         assert_eq!(plan.textures.len(), 1, "the picture is in the plan twice");
     }
 
     #[test]
     fn a_material_without_a_picture_has_none_in_the_plan() {
         let scene = sample_scene();
-        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
         assert!(plan.textures.is_empty());
         assert!(plan.items.iter().all(|i| i.textures.base_color.is_none()));
     }
@@ -726,7 +994,7 @@ mod tests {
         let mut scene = sample_scene();
         let cube = scene.find_by_name("Cube").expect("cube");
         scene.node_mut(cube).unwrap().visible = false;
-        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
         assert_eq!(plan.item_count(), 2);
     }
 
@@ -737,7 +1005,7 @@ mod tests {
         // The cube sits at x = -2.5.
         scene
             .set_transform(cube, alita_geom::Transform::from_translation(Vec3::new(-2.5, 1.0, 0.0)));
-        let plan = compose(&scene, Camera::default(), [800, 600], &[], background());
+        let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
 
         let cube_item = plan
             .items
@@ -754,10 +1022,46 @@ mod tests {
     }
 
     #[test]
+    fn the_wire_of_a_selected_object_is_in_the_selection_colour() {
+        let scene = sample_scene();
+        let cube = scene.find_by_name("Cube").expect("cube");
+        let shading = shading(ShadingMode::Wireframe);
+        let plan = compose(&scene, Camera::default(), [800, 600], &[cube], shading);
+
+        let item = plan
+            .items
+            .iter()
+            .find(|i| i.node == cube)
+            .expect("the cube is drawn");
+        assert!(!item.edges.is_empty(), "the cube has no wire");
+        for line in &item.edges {
+            assert_eq!(
+                line.color[..3],
+                shading.selected,
+                "the wire of the selected object is not in the selection colour"
+            );
+        }
+
+        // An object that is not selected keeps the colour of the wireframe.
+        let other = plan
+            .items
+            .iter()
+            .find(|i| i.node != cube)
+            .expect("another object is drawn");
+        for line in &other.edges {
+            assert_eq!(
+                line.color[..3],
+                shading.wireframe,
+                "the wire of an object that is not selected was changed"
+            );
+        }
+    }
+
+    #[test]
     fn the_selected_node_is_flagged() {
         let scene = sample_scene();
         let cube = scene.find_by_name("Cube").expect("cube");
-        let plan = compose(&scene, Camera::default(), [800, 600], &[cube], background());
+        let plan = compose(&scene, Camera::default(), [800, 600], &[cube], shading(ShadingMode::Material));
         let cube_item = plan
             .items
             .iter()
@@ -787,6 +1091,33 @@ mod tests {
         let (hit_id, point) = pick(&scene, &ray, &[]).expect("should hit the cube");
         assert_eq!(hit_id, id);
         assert!((point.z - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_ray_through_the_middle_of_the_picture_points_at_the_target() {
+        let camera = Camera::default();
+        let ray = camera.ray_through(0.0, 0.0, 1.5);
+        let forward = (camera.target - camera.position).normalize();
+        assert!(
+            (ray.direction - forward).length() < 1e-4,
+            "the ray points at {:?} instead of at the target",
+            ray.direction
+        );
+    }
+
+    #[test]
+    fn a_ray_through_the_corner_of_the_picture_misses_the_model() {
+        let mut scene = Scene::new();
+        scene.add_mesh("Cube", alita_mesh::cube(2.0), None);
+
+        // The camera looks at the model in the middle of the picture, and
+        // the corner of the picture is well to the side of it.
+        let camera = Camera::default();
+        let ray = camera.ray_through(-0.99, 0.99, 1.5);
+        assert!(
+            pick(&scene, &ray, &[]).is_none(),
+            "the ray through the corner of the picture hit the model"
+        );
     }
 
     #[test]

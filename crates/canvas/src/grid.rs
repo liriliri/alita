@@ -12,7 +12,7 @@
 //! long segment would be as bright as its two ends and nowhere else, and
 //! both ends of a grid line are far away, so the whole grid would be dark.
 
-use alita_compose::{CanvasVertex, Pass, PassGeometry};
+use alita_compose::{CanvasLine, Pass, PassGeometry};
 use alita_geom::Vec3;
 
 use crate::{CanvasState, Layer};
@@ -22,6 +22,18 @@ use crate::{CanvasState, Layer};
 /// The fade is worked out per piece, so a line that is cut into more pieces
 /// fades more smoothly.
 const PIECES: usize = 16;
+
+/// How wide the grid is on the screen, in pixels.
+///
+/// The grid is a drawing aid, so it is thin: it should be there when it is
+/// looked for and gone when it is not.
+const WIDTH: f32 = 1.0;
+
+/// How wide the axes are on the screen, in pixels.
+///
+/// The axes say which way is which, so they are a little bolder than the
+/// grid they stand in.
+const AXIS_WIDTH: f32 = 1.5;
 
 /// The floor grid: the lines on the ground plane.
 pub struct GridLayer {
@@ -261,7 +273,7 @@ fn snapped(point: Vec3, step: f32) -> Vec3 {
 /// The line is cut into pieces, because the fade is worked out for each
 /// piece and a line drawn as one piece would be as bright as its two ends.
 fn push_fading_line(
-    lines: &mut Vec<CanvasVertex>,
+    lines: &mut Vec<CanvasLine>,
     from: Vec3,
     to: Vec3,
     colour: &[f32; 3],
@@ -272,29 +284,32 @@ fn push_fading_line(
     for piece in 0..PIECES {
         let start = from.lerp(to, piece as f32 / PIECES as f32);
         let end = from.lerp(to, (piece + 1) as f32 / PIECES as f32);
-        for point in [start, end] {
-            let fade = fade_at(point, ground, extent);
-            lines.push(CanvasVertex {
-                position: point.to_array(),
-                color: [colour[0], colour[1], colour[2], alpha * fade],
-            });
-        }
+        // The piece is as bright as the average of its two ends, which is
+        // what it would have been had the fade been worked out along the
+        // piece rather than for the piece.
+        let fade = (fade_at(start, ground, extent) + fade_at(end, ground, extent)) * 0.5;
+        lines.push(CanvasLine {
+            start: start.to_array(),
+            end: end.to_array(),
+            color: [colour[0], colour[1], colour[2], alpha * fade],
+            width: WIDTH,
+        });
     }
 }
 
 /// Push a line that does not fade.
 fn push_solid_line(
-    lines: &mut Vec<CanvasVertex>,
+    lines: &mut Vec<CanvasLine>,
     from: Vec3,
     to: Vec3,
     colour: &[f32; 3],
 ) {
-    for point in [from, to] {
-        lines.push(CanvasVertex {
-            position: point.to_array(),
-            color: [colour[0], colour[1], colour[2], 1.0],
-        });
-    }
+    lines.push(CanvasLine {
+        start: from.to_array(),
+        end: to.to_array(),
+        color: [colour[0], colour[1], colour[2], 1.0],
+        width: AXIS_WIDTH,
+    });
 }
 
 /// How bright a point of the grid is: full near the camera, gone at the

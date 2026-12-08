@@ -23,7 +23,7 @@
 //! trip through the CPU.
 
 use alita_canvas::{Canvas, CanvasState};
-use alita_compose::{Camera, CanvasPlan, RenderPlan, compose};
+use alita_compose::{Camera, CanvasPlan, RenderPlan, Shading, compose};
 use alita_engine::{Registry, Session, dispatch};
 use alita_geom::{Vec3, spherical_angles, spherical_position};
 use alita_gpu::Renderer;
@@ -43,6 +43,7 @@ const WHEEL_ZOOM_STEP: f32 = 1.2;
 const POINTS_PER_NOTCH: f32 = 100.0;
 
 pub mod theme;
+mod shading;
 mod toolbar;
 
 /// The state the UI keeps between frames.
@@ -215,12 +216,18 @@ impl AlitaApp {
     /// The background comes from the theme, so the scene sits in the colour
     /// the palette asks for.
     pub fn plan(&self, viewport: [u32; 2]) -> RenderPlan {
+        let tokens = self.theme.tokens();
         compose(
             &self.session.scene,
             self.session.camera,
             viewport,
             &self.session.selection,
-            self.theme.tokens().viewport_background.normalized(),
+            Shading {
+                mode: self.session.shading,
+                background: tokens.viewport_background.normalized(),
+                wireframe: tokens.wireframe.normalized(),
+                selected: tokens.selection.normalized(),
+            },
         )
     }
 
@@ -238,6 +245,7 @@ impl AlitaApp {
             tokens: &tokens,
             flags: self.session.overlays,
             edit: self.session.edit.as_ref(),
+            shading: self.session.shading,
         };
         self.canvas.build(&state)
     }
@@ -546,6 +554,10 @@ impl AlitaApp {
                     "starting"
                 });
                 ui.end_row();
+
+                ui.label("Shading");
+                ui.label(self.session.shading.label());
+                ui.end_row();
             });
 
         ui.add_space(8.0);
@@ -609,8 +621,11 @@ impl AlitaApp {
     /// The 3D picture is drawn by the GPU crate into a texture; this panel
     /// shows that texture through a paint callback, so the picture never makes
     /// a round trip through the CPU.
+    ///
+    /// The panel has no frame, so the picture comes right up to the edges of
+    /// the area the other panels leave: there is no padding around it.
     fn central_panel(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default_margins().show(ui, |ui| {
+        egui::CentralPanel::no_frame().show(ui, |ui| {
             let rect = ui.available_rect_before_wrap();
 
             // The picture is drawn at the size of the viewport in pixels.
@@ -621,6 +636,11 @@ impl AlitaApp {
                 self.viewport = [width, height];
             }
             self.viewport_rect = rect;
+
+            // The area behind the picture is painted in the colour of the
+            // panels, so the window does not show through it.
+            ui.painter()
+                .rect_filled(rect, 0.0, ui.visuals().panel_fill);
 
             if self.has_renderer() {
                 // The callback draws the finished picture into egui's pass.
@@ -650,6 +670,13 @@ impl AlitaApp {
             );
             self.handle_viewport_input(response, ui.ctx());
 
+            // The shading buttons, in the corner of the viewport, the way
+            // Blender has them in the corner of its viewport.
+            let tokens = self.theme.tokens();
+            if let Some(mode) = shading::buttons(ui, rect, self.session.shading, &tokens) {
+                self.set_shading(mode);
+            }
+
             // The wheel zooms the view in, towards the point under the
             // pointer.
             self.handle_scroll(ui.ctx());
@@ -669,12 +696,23 @@ impl AlitaApp {
                     .is_some_and(|pos| response.rect.contains(pos))
         });
         if panning {
+            // A drag that begins on the shading buttons is not a slide of
+            // the canvas.
+            if self.over_shading_buttons(ctx) {
+                return;
+            }
             let delta = ctx.input(|input| input.pointer.delta());
             self.pan(delta);
             return;
         }
 
         if response.drag_started() {
+            // A drag that begins on the shading buttons is not a turn of
+            // the model.
+            if self.over_shading_buttons(ctx) {
+                return;
+            }
+
             // The orbit starts from the camera's current angles, so the
             // camera turns at a steady speed however far it has already
             // turned.
@@ -704,6 +742,69 @@ impl AlitaApp {
         if response.drag_stopped() {
             self.drag = None;
         }
+
+        // A click picks what is under the pointer. A drag is not a click,
+        // so turning the model does not select anything.
+        if response.clicked() {
+            self.pick_at(ctx);
+        }
+    }
+
+    /// Select what is under the pointer.
+    ///
+    /// A click on an object selects it, and a click on nothing clears the
+    /// selection. Ctrl turns the object on and off, and Shift adds to the
+    /// selection, the way Blender does it.
+    fn pick_at(&mut self, ctx: &Context) {
+        // The shading buttons sit in the corner of the viewport, and a
+        // click on one of them is not a click on the scene.
+        if self.over_shading_buttons(ctx) {
+            return;
+        }
+        let Some(pointer) = ctx.input(|input| input.pointer.interact_pos()) else {
+            return;
+        };
+        let Some(ray) = self.ray_through(pointer) else {
+            return;
+        };
+
+        let (ctrl, shift) = ctx.input(|input| (input.modifiers.ctrl, input.modifiers.shift));
+        let mode = if ctrl {
+            "toggle"
+        } else if shift {
+            "add"
+        } else {
+            "replace"
+        };
+        self.run_command(
+            "selection.pick",
+            &serde_json::json!({
+                "ray": {
+                    "origin": ray.origin.to_array(),
+                    "direction": ray.direction.to_array(),
+                },
+                "mode": mode,
+            }),
+        );
+    }
+
+    /// The ray from the camera through a point of the viewport.
+    fn ray_through(&self, pointer: egui::Pos2) -> Option<alita_geom::Ray> {
+        let rect = self.viewport_rect;
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return None;
+        }
+        let centre = rect.center();
+        let across = (pointer.x - centre.x) / (rect.width() * 0.5);
+        let up_down = -(pointer.y - centre.y) / (rect.height() * 0.5);
+        let aspect = rect.width() / rect.height();
+        Some(self.session.camera.ray_through(across, up_down, aspect))
+    }
+
+    /// Whether the pointer is over the shading buttons.
+    fn over_shading_buttons(&self, ctx: &Context) -> bool {
+        ctx.input(|input| input.pointer.interact_pos())
+            .is_some_and(|pos| shading::corner(self.viewport_rect).contains(pos))
     }
 
     /// What the wheel does in the viewport.
@@ -1262,6 +1363,182 @@ mod tests {
         assert!(
             (after_x - before_x).abs() < 1e-3 && (after_y - before_y).abs() < 1e-3,
             "the point under the pointer moved: ({before_x}, {before_y}) to ({after_x}, {after_y})"
+        );
+    }
+
+    #[test]
+    fn the_picture_has_no_padding_around_it() {
+        // The picture comes right up to the edges of the area the other
+        // panels leave, so there is no padding around the viewport.
+        let (ctx, input) = window();
+        let mut app = AlitaApp::new();
+
+        let mut middle = egui::Rect::NOTHING;
+        ctx.begin_pass(input);
+        ctx.root_ui(|ui| {
+            app.top_panel(ui);
+            app.bottom_panel(ui);
+            app.right_panel(ui);
+
+            // What is left is where the picture goes.
+            middle = ui.available_rect_before_wrap();
+            app.central_panel(ui);
+        });
+        ctx.end_pass().textures_delta.clear();
+
+        let drawn = app.viewport_rect;
+        let fills_it = (drawn.min - middle.min).length() < 0.01
+            && (drawn.max - middle.max).length() < 0.01;
+        assert!(
+            fills_it,
+            "the picture does not fill the area the panels left: {drawn:?} against {middle:?}"
+        );
+    }
+
+    /// Press the pointer at a place and let it go again.
+    fn click(
+        ctx: &egui::Context,
+        app: &mut AlitaApp,
+        input: &mut egui::RawInput,
+        at: egui::Pos2,
+    ) {
+        input.events.push(egui::Event::PointerMoved(at));
+        input.events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        frame(ctx, app, input);
+
+        // And it is let go without moving.
+        input.events.clear();
+        input.events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        frame(ctx, app, input);
+    }
+
+    /// Where a point of the scene is drawn on the screen.
+    fn screen_position(camera: &Camera, point: alita_geom::Vec3, rect: egui::Rect) -> egui::Pos2 {
+        let aspect = rect.width() / rect.height();
+        let clip = camera.view_projection(aspect)
+            * alita_geom::Vec4::new(point.x, point.y, point.z, 1.0);
+        let ndc = clip.truncate() / clip.w;
+        egui::Pos2::new(
+            rect.center().x + ndc.x * rect.width() * 0.5,
+            rect.center().y - ndc.y * rect.height() * 0.5,
+        )
+    }
+
+    #[test]
+    fn a_click_in_the_viewport_selects_what_is_under_the_pointer() {
+        let (ctx, mut input) = window();
+        let mut app = AlitaApp::new();
+        frame(&ctx, &mut app, &input);
+
+        // The pointer is over the cube in the middle of the viewport.
+        let centre = app.viewport_rect.center();
+        click(&ctx, &mut app, &mut input, centre);
+
+        assert_eq!(
+            app.session.selection,
+            vec![alita_scene::NodeId(0)],
+            "the cube under the pointer was not selected"
+        );
+    }
+
+    #[test]
+    fn a_click_where_the_model_is_drawn_selects_it() {
+        let (ctx, mut input) = window();
+        let mut app = AlitaApp::new();
+        frame(&ctx, &mut app, &input);
+
+        // A point on the front of the cube, well to the side of the middle
+        // of the picture, and where the cube is really drawn.
+        let point = alita_geom::Vec3::new(0.6, 0.6, 1.0);
+        let spot = screen_position(&app.session.camera, point, app.viewport_rect);
+        click(&ctx, &mut app, &mut input, spot);
+
+        assert_eq!(
+            app.session.selection,
+            vec![alita_scene::NodeId(0)],
+            "the cube was not selected where it is drawn"
+        );
+    }
+
+    #[test]
+    fn a_click_on_nothing_clears_the_selection() {
+        let (ctx, mut input) = window();
+        let mut app = AlitaApp::new();
+        assert!(app.run_command("selection.set", &serde_json::json!({"node": 0})));
+        frame(&ctx, &mut app, &input);
+
+        // A click in the corner of the viewport, where there is nothing.
+        let rect = app.viewport_rect;
+        let corner = egui::Pos2::new(rect.left() + 4.0, rect.top() + 4.0);
+        click(&ctx, &mut app, &mut input, corner);
+
+        assert!(
+            app.session.selection.is_empty(),
+            "the selection was not cleared"
+        );
+    }
+
+    #[test]
+    fn a_drag_in_the_viewport_does_not_select() {
+        let (ctx, mut input) = window();
+        let mut app = AlitaApp::new();
+        frame(&ctx, &mut app, &input);
+
+        let start = app.viewport_rect.center();
+        let end = egui::Pos2::new(start.x + 60.0, start.y);
+
+        input.events.push(egui::Event::PointerMoved(start));
+        input.events.push(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        frame(&ctx, &mut app, &input);
+
+        // The pointer is dragged away and let go: that is a turn of the
+        // model, not a click.
+        input.events.clear();
+        input.events.push(egui::Event::PointerMoved(end));
+        input.events.push(egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        frame(&ctx, &mut app, &input);
+
+        assert!(
+            app.session.selection.is_empty(),
+            "the drag selected something"
+        );
+    }
+
+    #[test]
+    fn the_picture_follows_the_shading_mode() {
+        let mut app = AlitaApp::new();
+
+        // The material shading draws the surfaces.
+        let material = app.plan([800, 600]);
+        assert!(material.triangle_count() > 0);
+
+        // The wireframe draws the edges and no surfaces.
+        assert!(app.set_shading(alita_compose::ShadingMode::Wireframe));
+        let wireframe = app.plan([800, 600]);
+        assert_eq!(wireframe.triangle_count(), 0, "the wireframe has surfaces");
+        assert!(
+            wireframe.items.iter().any(|item| !item.edges.is_empty()),
+            "the wireframe has no edges"
         );
     }
 

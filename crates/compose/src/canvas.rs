@@ -14,9 +14,12 @@ use bytemuck::{Pod, Zeroable};
 
 /// A pass in the order the canvas draws.
 ///
-/// The canvas never writes to the depth buffer. Everything it draws is
-/// tested against the depth of the scene, so the things standing in front
-/// hide it, and nothing the canvas draws hides anything else.
+/// The canvas never writes to the depth buffer. The gizmo pass is drawn
+/// over everything else, so what it draws is not tested against the depth
+/// of the scene at all: the outline of a selection is not swallowed by the
+/// object it belongs to. The other passes are tested against the depth of
+/// the scene, so the things standing in front hide them, and nothing the
+/// canvas draws hides anything else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pass {
     /// Solid things, in front of everything else.
@@ -63,12 +66,37 @@ pub struct CanvasVertex {
     pub color: [f32; 4],
 }
 
+/// A line of the canvas.
+///
+/// A line is not a pair of points but a segment with a colour and a width.
+/// A line on the screen is a band of so many pixels, however near or far
+/// the thing it draws is, so the width belongs to the line and not to the
+/// place it is drawn at.
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct CanvasLine {
+    /// Where the line starts, in world space.
+    pub start: [f32; 3],
+    /// Where the line ends, in world space.
+    pub end: [f32; 3],
+    /// The colour of the line, in gamma space.
+    ///
+    /// The canvas draws lines and marks, not lit surfaces, so its colours
+    /// are already the colours of a line on the screen.
+    pub color: [f32; 4],
+    /// How wide the line is on the screen, in pixels.
+    pub width: f32,
+}
+
 /// The geometry of one pass.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PassGeometry {
-    /// The lines, as pairs of vertices.
-    pub lines: Vec<CanvasVertex>,
+    /// The lines of the pass.
+    pub lines: Vec<CanvasLine>,
     /// The triangles, as triples of vertices.
+    ///
+    /// No layer draws triangles yet: the canvas is a set of lines. The
+    /// triangles are here for the layer that will draw a filled shape.
     pub triangles: Vec<CanvasVertex>,
 }
 
@@ -109,7 +137,7 @@ impl CanvasPlan {
 
     /// How many lines the whole canvas draws.
     pub fn line_count(&self) -> usize {
-        self.passes.iter().map(|p| p.lines.len() / 2).sum()
+        self.passes.iter().map(|p| p.lines.len()).sum()
     }
 
     /// How many triangles the whole canvas draws.
@@ -195,19 +223,19 @@ mod tests {
     #[test]
     fn the_plan_keeps_each_pass_apart() {
         let mut plan = CanvasPlan::new([800, 600]);
-        let vertex = |x: f32| CanvasVertex {
-            position: [x, 0.0, 0.0],
+        let line = |x: f32| CanvasLine {
+            start: [x, 0.0, 0.0],
+            end: [x + 1.0, 0.0, 0.0],
             color: [1.0, 1.0, 1.0, 1.0],
+            width: 1.0,
         };
 
-        // A line is two vertices, so a pass holds two of them per line.
-        plan.pass_mut(Pass::Overlay).lines.push(vertex(0.0));
-        plan.pass_mut(Pass::Overlay).lines.push(vertex(1.0));
-        plan.pass_mut(Pass::Gizmo).lines.push(vertex(2.0));
-        plan.pass_mut(Pass::Gizmo).lines.push(vertex(3.0));
+        // A line is one segment, so a pass holds one of them per line.
+        plan.pass_mut(Pass::Overlay).lines.push(line(0.0));
+        plan.pass_mut(Pass::Gizmo).lines.push(line(2.0));
 
-        assert_eq!(plan.pass(Pass::Overlay).lines.len(), 2);
-        assert_eq!(plan.pass(Pass::Gizmo).lines.len(), 2);
+        assert_eq!(plan.pass(Pass::Overlay).lines.len(), 1);
+        assert_eq!(plan.pass(Pass::Gizmo).lines.len(), 1);
         assert!(plan.pass(Pass::Opaque).is_empty());
         assert_eq!(plan.line_count(), 2);
     }

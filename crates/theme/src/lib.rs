@@ -159,6 +159,8 @@ pub struct Tokens {
     pub axis_z: Rgb,
     /// The colour of the outline around what is selected.
     pub selection: Rgb,
+    /// The colour of the wireframe.
+    pub wireframe: Rgb,
     /// The corner radius of a widget, in points.
     pub radius: u8,
     /// The corner radius of a small widget, in points.
@@ -204,6 +206,7 @@ impl Tokens {
             axis_y: Rgb::hex(0x7fb069),
             axis_z: Rgb::hex(0x5b8fd6),
             selection: Rgb::hex(0x9d92ff),
+            wireframe: Rgb::hex(0x9aa0ab),
             radius: 4,
             radius_small: 3,
             radius_large: 8,
@@ -229,6 +232,7 @@ impl Tokens {
             axis_y: Rgb::hex(0x4a9a3c),
             axis_z: Rgb::hex(0x3a72c8),
             selection: Rgb::hex(0x8b80ff),
+            wireframe: Rgb::hex(0xa9b0bc),
             radius: 4,
             radius_small: 3,
             radius_large: 8,
@@ -254,6 +258,7 @@ impl Tokens {
             axis_y: Rgb::hex(0x74c07a),
             axis_z: Rgb::hex(0x4ea1ff),
             selection: Rgb::hex(0x7cc0ff),
+            wireframe: Rgb::hex(0x8b98ab),
             radius: 2,
             radius_small: 2,
             radius_large: 4,

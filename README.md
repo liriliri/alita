@@ -16,7 +16,16 @@ by an agent, which calls the same commands the command line dispatches.
   show and hide.
 - An undo history.
 - A canvas: a 3D viewport with a floor grid, the world axes, the cursor and
-  the outline of the selection, drawn over the scene on the GPU.
+  the outline of the selection, drawn over the scene on the GPU. The outline
+  follows the shape of the object, the way Blender draws it, and in the
+  wireframe the wire of a selected object is in the selection colour. The
+  lines have a width of their own in pixels and soft edges, and the picture
+  is drawn with several samples in every pixel, so the edges of the models
+  are smooth as well.
+- Three ways to look at the scene, the way Blender has them: the edges of
+  the meshes, the surfaces in the colour of their materials, and the
+  surfaces with the pictures of their materials. Three balls in the top
+  right corner of the viewport pick one.
 - An edit mode: the vertices, edges and faces of one object can be selected,
   moved and extruded.
 - Model files: glTF and GLB are opened and saved. The toolbar opens a file, a
@@ -39,7 +48,7 @@ That opens the window. Give it a model file and it opens that:
 
     +----------------------------------------------------------------+
     | Open…     Save     Save As…     Frame    model.glb             |
-    +----------------------+---------------------------------------+
+    +----------------------+----o-----+-----------------------------+
     |                                       | Scene                |
     |                                       |   Cube 1             |
     |             3D canvas                 |   Sphere 1           |
@@ -54,9 +63,17 @@ That opens the window. Give it a model file and it opens that:
 
 The toolbar opens a model file, saves it, and puts the camera where the whole
 model can be seen. A model file dropped on the window is opened the same way.
+The three balls in the top right corner of the viewport say how the scene is
+to be shaded: the edges of the meshes, the surfaces in the colour of their
+materials, or the surfaces with the pictures of their materials. The one in
+use is the one that is filled in.
 
-The pointer does four things:
+The pointer does five things:
 
+- A click selects the object under the pointer, and a click on nothing
+  clears the selection. Ctrl and the shift key change what the click does
+  with the selection: ctrl turns the object on and off, and shift adds to
+  the selection.
 - Dragging in the viewport turns the model the way the mouse goes.
 - Holding the right button drags the canvas sideways.
 - The wheel zooms in towards the point under the pointer, one notch at a

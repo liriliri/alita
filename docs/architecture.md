@@ -77,15 +77,72 @@ The passes are the drawing order, and they are also the depth rules:
     overlay       over the scene: the grid, the axes, the cursor
     gizmo         over everything: the outline of the selection
 
-The canvas never writes to the depth buffer. Everything it draws is tested
-against the depth of the scene, so the parts of an object that stand in front
-hide the grid, and nothing the canvas draws hides anything else.
+The canvas never writes to the depth buffer. The gizmo pass is drawn over
+everything else, so what it draws is not tested against the depth of the
+scene at all: the outline of a selection is not swallowed by the object it
+belongs to. The other passes are tested against the depth of the scene, so
+the parts of an object that stand in front hide the grid, and nothing the
+canvas draws hides anything else.
 
 The grid's step follows the camera and it fades out radially, so it holds
 about the same number of lines near and far and the horizon does not turn
 into noise. The fade is worked out for each piece of a line rather than for
 the line as a whole, because the two ends of a grid line are its furthest
 points from the camera.
+
+A line is not a hairline. The graphics card draws a line one pixel wide and
+no wider, so a line that runs away from the camera is no thinner than one
+that faces it, and its edge is a hard step. The lines of the canvas are
+therefore drawn as bands: the renderer puts the two ends of a line through
+the same matrix the scene is drawn with, works out where they are on the
+screen, and draws a rectangle of so many pixels across the line. The width
+is counted in pixels, so it does not shrink with the distance, and the edge
+of the band fades out, so the line has a soft edge. This is how Blender
+draws its lines, and it is the difference between a line and a row of
+stairs.
+
+The width belongs to the line and not to the renderer: the grid is thin, the
+outline of a selection is bold, and the wire of the scene is thin again.
+The renderer is told how wide a line is and nothing else.
+
+## The three ways of looking at the scene
+
+The viewport can show the scene in three ways, and they are the three ways
+Blender has: the edges of the meshes, the surfaces in the colour of their
+materials, and the surfaces with the pictures of their materials. The balls
+in the corner of the viewport pick one, and they are balls because Blender
+has them as balls: the icons are drawn by hand, as the canvas draws its
+lines.
+
+The mode is a view of the scene and not a part of it, so it sits in the
+session next to the overlays and the camera. Nothing is undone when it
+changes and nothing is written to the file: a model file says what the
+model is, not how it was looked at.
+
+It is a command as well, `viewport.setShading`, so the command line changes
+the shading the same way the buttons do, and the command line renders a
+scene in the mode it is given.
+
+The plan says what to draw, so the mode is worked out in the compose step
+rather than in the renderer. A wireframe is a set of edges and no surfaces,
+and a solid surface is a surface without the pictures of its material, so
+the plan holds one or the other. The renderer is not told what a wireframe
+is: it draws the lines and the surfaces it is given, and the lines are the
+lines of the canvas, because a wireframe is a set of lines and not a set of
+surfaces.
+
+The mode says how a selection is shown, because Blender says it the same
+way. In the wireframe the wire of a selected object is in the selection
+colour, so the mode is worked out in the compose step, where the wire is
+built. In the other two modes the object is outlined: the outline is the
+set of edges where one face of the mesh points at the camera and the
+neighbouring face points away, which is the edge of the shape. Blender
+finds that edge in screen space, by looking at a picture of the object and
+finding where it ends; here it is worked out from the faces themselves, so
+the mesh crate is asked which edges are on the outline and the canvas is
+asked to draw them. The camera is what says which way a face points, so
+that question is answered where the camera is, and the mesh is only asked
+about the shape.
 
 ## The document is a file
 
@@ -175,6 +232,16 @@ The canvas is drawn into the same target, over the scene, in the same pass.
 That is what gives the overlays their depth: the grid is drawn after the
 scene and tested against the scene's depth, so an object standing on the
 floor hides the grid behind it.
+
+## Why the picture is drawn with several samples
+
+A pixel is either in a face or out of it, so the edge of a face in the
+picture is a hard step, and a picture of a cube looks like a staircase. The
+picture is therefore drawn with four samples in every pixel, and the samples
+are resolved into the picture that is shown: a pixel that an edge runs
+through holds some of what is on either side of it, and the edge is soft.
+This is what the viewport of Blender does, and it costs one extra texture
+and no time at all.
 
 ## The camera and the depth range
 
@@ -294,6 +361,19 @@ bitangent follows from the two, and the fourth number of the tangent says
 which way the texture turns, which is what keeps the corners of a mirrored
 surface from lighting the wrong way. The normal is then put back into the
 frame of the world, and the light is computed with that.
+
+## How an object is picked
+
+A click in the viewport picks the object under the pointer. The window
+builds a ray from the camera through the point under the pointer and asks
+the scene what the ray meets, and the answer is a command:
+`selection.pick`. The mode says what the pick does with the selection, so
+the same command replaces the selection, adds to it, or turns the object
+in it on and off, which is what ctrl and the shift key do in the window.
+
+The pick is a command and not a thing the window does, so the command line
+can pick as well: a ray is a place and a direction, and nothing more. The
+window is the only thing that knows where the pointer is.
 
 ## The history
 

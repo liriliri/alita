@@ -122,7 +122,7 @@ pub fn apply(ctx: &Context, theme: Theme) {
 }
 
 /// The colour egui draws with.
-fn color(rgb: Rgb) -> Color32 {
+pub(crate) fn color(rgb: Rgb) -> Color32 {
     Color32::from_rgb(rgb.r, rgb.g, rgb.b)
 }
 

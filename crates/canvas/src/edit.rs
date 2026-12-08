@@ -8,10 +8,21 @@
 //! size on the screen whether the camera is close to the mesh or far above
 //! it.
 
-use alita_compose::{CanvasVertex, Pass, PassGeometry};
+use alita_compose::{CanvasLine, Pass, PassGeometry};
 use alita_geom::Vec3;
 
 use crate::{CanvasState, Layer};
+
+/// How wide the wire of the mesh being edited is, in pixels.
+///
+/// It is a drawing of the shape, so it is thin, but a little over a pixel,
+/// so that it does not break up where it runs diagonally.
+const WIRE_WIDTH: f32 = 1.5;
+
+/// How wide the parts of the mesh that are picked out are, in pixels.
+///
+/// They are the subject of the work, so they are bolder.
+const PICKED_WIDTH: f32 = 2.0;
 
 /// The overlay of the edit mode.
 pub struct EditLayer {
@@ -82,6 +93,7 @@ impl Layer for EditLayer {
                 world.transform_point(pb),
                 &dim,
                 0.35,
+                WIRE_WIDTH,
             );
         }
 
@@ -99,6 +111,7 @@ impl Layer for EditLayer {
                 world.transform_point(pb),
                 &bright,
                 1.0,
+                PICKED_WIDTH,
             );
         }
 
@@ -133,28 +146,30 @@ fn vertex_size(state: &CanvasState<'_>) -> f32 {
 
 /// Push a line.
 fn push_line(
-    lines: &mut Vec<CanvasVertex>,
+    lines: &mut Vec<CanvasLine>,
     from: Vec3,
     to: Vec3,
     colour: &[f32; 3],
     alpha: f32,
+    width: f32,
 ) {
-    for point in [from, to] {
-        lines.push(CanvasVertex {
-            position: point.to_array(),
-            color: [colour[0], colour[1], colour[2], alpha],
-        });
-    }
+    lines.push(CanvasLine {
+        start: from.to_array(),
+        end: to.to_array(),
+        color: [colour[0], colour[1], colour[2], alpha],
+        width,
+    });
 }
 
 /// Push the cross that marks a vertex.
-fn push_cross(lines: &mut Vec<CanvasVertex>, at: Vec3, size: f32, colour: &[f32; 3]) {
+fn push_cross(lines: &mut Vec<CanvasLine>, at: Vec3, size: f32, colour: &[f32; 3]) {
     push_line(
         lines,
         at - Vec3::new(size, 0.0, 0.0),
         at + Vec3::new(size, 0.0, 0.0),
         colour,
         1.0,
+        PICKED_WIDTH,
     );
     push_line(
         lines,
@@ -162,5 +177,6 @@ fn push_cross(lines: &mut Vec<CanvasVertex>, at: Vec3, size: f32, colour: &[f32;
         at + Vec3::new(0.0, size, 0.0),
         colour,
         1.0,
+        PICKED_WIDTH,
     );
 }

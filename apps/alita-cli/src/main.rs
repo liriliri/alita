@@ -4,7 +4,7 @@
 //! the menus do, by id. Everything the app can do can be done from here, with
 //! no window and no screen.
 
-use alita_compose::compose;
+use alita_compose::{Shading, compose};
 use alita_engine::{Registry, Session, dispatch};
 use alita_gpu::Renderer;
 use alita_scene::NodeId;
@@ -256,17 +256,22 @@ fn render(
     height: u32,
     theme: Theme,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let tokens = theme.tokens();
     let plan = compose(
         &session.scene,
         session.camera,
         [width, height],
         &session.selection,
-        theme.tokens().viewport_background.normalized(),
+        Shading {
+            mode: session.shading,
+            background: tokens.viewport_background.normalized(),
+            wireframe: tokens.wireframe.normalized(),
+            selected: tokens.selection.normalized(),
+        },
     );
 
     // The canvas is drawn over the scene, so the command line gives the
     // same picture as the window.
-    let tokens = theme.tokens();
     let mut canvas = alita_canvas::Canvas::new();
     let state = alita_canvas::CanvasState {
         scene: &session.scene,
@@ -276,6 +281,7 @@ fn render(
         tokens: &tokens,
         flags: session.overlays,
         edit: session.edit.as_ref(),
+        shading: session.shading,
     };
     let canvas_plan = canvas.build(&state);
 

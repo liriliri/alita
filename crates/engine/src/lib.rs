@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use alita_compose::{Camera, OverlayFlags};
+use alita_compose::{Camera, OverlayFlags, ShadingMode, pick};
 use alita_geom::{Transform, Vec3};
 use alita_mesh::Mesh;
 use alita_scene::{EditMode, EditState, Material, NodeId, Scene};
@@ -36,6 +36,9 @@ pub enum EngineError {
     /// The command needs an overlay and the name does not name one.
     #[error("no overlay with the name '{0}'")]
     UnknownOverlay(String),
+    /// The command needs a shading mode and the name does not name one.
+    #[error("no shading mode with the name '{0}'")]
+    UnknownShading(String),
     /// The command works on the elements of an object and the session is not
     /// in edit mode.
     #[error("the session is not in edit mode")]
@@ -154,6 +157,11 @@ pub struct Session {
     /// The overlays are a view of the scene and not a part of it, so they
     /// are not in the history and nothing is undone when they change.
     pub overlays: OverlayFlags,
+    /// How the scene is shaded in the viewport.
+    ///
+    /// It is a view of the scene and not a part of it, like the overlays,
+    /// so nothing is undone when it changes.
+    pub shading: ShadingMode,
     /// The file the session is working on, if it is working on one.
     ///
     /// It is not part of the model, so it is not in the history.
@@ -187,6 +195,7 @@ impl Session {
             selection: Vec::new(),
             camera: Camera::default(),
             overlays: OverlayFlags::default(),
+            shading: ShadingMode::default(),
             document: None,
             mode: EditMode::Object,
             edit: None,
@@ -203,6 +212,7 @@ impl Session {
             selection: Vec::new(),
             camera: Camera::default(),
             overlays: OverlayFlags::default(),
+            shading: ShadingMode::default(),
             document: None,
             mode: EditMode::Object,
             edit: None,
@@ -651,6 +661,15 @@ pub fn core_commands() -> Vec<CommandSpec> {
             run: run_selection_set,
         },
         CommandSpec {
+            id: "selection.pick",
+            label: "Pick Object",
+            menu: &["Select"],
+            shortcut: None,
+            params: r#"{"ray":{"origin":[x,y,z],"direction":[x,y,z]},"mode":string}"#,
+            enabled: |_| Ok(()),
+            run: run_selection_pick,
+        },
+        CommandSpec {
             id: "selection.clear",
             label: "Clear Selection",
             menu: &["Select"],
@@ -709,6 +728,15 @@ pub fn core_commands() -> Vec<CommandSpec> {
             params: r#"{"layer":string,"visible":boolean}"#,
             enabled: |_| Ok(()),
             run: run_canvas_set_overlay,
+        },
+        CommandSpec {
+            id: "viewport.setShading",
+            label: "Set Shading",
+            menu: &["View"],
+            shortcut: None,
+            params: r#"{"mode":string}"#,
+            enabled: |_| Ok(()),
+            run: run_viewport_set_shading,
         },
         CommandSpec {
             id: "viewport.orbit",
@@ -1221,6 +1249,64 @@ fn run_selection_set(session: &mut Session, args: &Value) -> Result<Value> {
     Ok(json!({"node": id.0}))
 }
 
+/// Pick the object under a ray, and select it.
+///
+/// The mode says what the pick does with the selection: it replaces it,
+/// adds the object to it, or turns the object in it on and off. A ray that
+/// hits nothing clears the selection, unless the mode is to add or to
+/// toggle.
+fn run_selection_pick(session: &mut Session, args: &Value) -> Result<Value> {
+    let ray = args.get("ray").cloned().unwrap_or(Value::Null);
+    let origin = param_vec3(&ray, "origin", Vec3::ZERO)?;
+    let direction = param_vec3(&ray, "direction", Vec3::ZERO)?;
+    if direction == Vec3::ZERO {
+        return Err(EngineError::BadParameter {
+            name: "direction".into(),
+            reason: "the ray has no direction".into(),
+        });
+    }
+
+    let mode = match args.get("mode").and_then(Value::as_str) {
+        None | Some("replace") => "replace",
+        Some("add") => "add",
+        Some("toggle") => "toggle",
+        Some(other) => {
+            return Err(EngineError::BadParameter {
+                name: "mode".into(),
+                reason: format!("expected replace, add or toggle, not {other}"),
+            });
+        }
+    };
+
+    let ray = alita_geom::Ray::new(origin, direction);
+    let Some((id, point)) = pick(&session.scene, &ray, &session.selection) else {
+        // Nothing under the ray: the selection goes, unless the pick was
+        // to add to it or to turn something in it on and off.
+        if mode == "replace" {
+            session.selection.clear();
+        }
+        return Ok(json!({"node": Value::Null}));
+    };
+
+    match mode {
+        "add" => {
+            if !session.selection.contains(&id) {
+                session.selection.push(id);
+            }
+        }
+        "toggle" => {
+            match session.selection.iter().position(|n| *n == id) {
+                Some(index) => {
+                    session.selection.remove(index);
+                }
+                None => session.selection.push(id),
+            }
+        }
+        _ => session.selection = vec![id],
+    }
+    Ok(json!({"node": id.0, "point": point.to_array()}))
+}
+
 fn run_selection_clear(session: &mut Session, _args: &Value) -> Result<Value> {
     session.selection.clear();
     Ok(json!({"ok": true}))
@@ -1241,6 +1327,18 @@ fn run_canvas_set_overlay(session: &mut Session, args: &Value) -> Result<Value> 
         return Err(EngineError::UnknownOverlay(layer));
     }
     Ok(json!({"layer": layer, "visible": visible}))
+}
+
+/// Say how the scene is to be shaded in the viewport.
+///
+/// The mode is one of "wireframe", "solid" or "material".
+fn run_viewport_set_shading(session: &mut Session, args: &Value) -> Result<Value> {
+    let name = param_string(args, "mode")?;
+    let Some(shading) = ShadingMode::from_name(&name) else {
+        return Err(EngineError::UnknownShading(name));
+    };
+    session.shading = shading;
+    Ok(json!({"mode": shading.name()}))
 }
 
 fn run_viewport_orbit(session: &mut Session, args: &Value) -> Result<Value> {
@@ -1893,6 +1991,105 @@ mod tests {
             err.to_string().contains("could not read"),
             "the reason was not clear: {err}"
         );
+    }
+
+    #[test]
+    fn a_ray_picks_the_object_it_hits() {
+        let (mut s, r) = session_with_registry();
+
+        // A ray from above, straight down onto the cube.
+        dispatch(
+            &mut s,
+            &r,
+            "selection.pick",
+            &json!({
+                "ray": {
+                    "origin": [0.0, 10.0, 0.0],
+                    "direction": [0.0, -1.0, 0.0],
+                }
+            }),
+        )
+        .expect("should run");
+        assert_eq!(s.selection.len(), 1, "the cube was not picked");
+    }
+
+    #[test]
+    fn a_ray_that_hits_nothing_clears_the_selection() {
+        let (mut s, r) = session_with_registry();
+        dispatch(&mut s, &r, "selection.set", &json!({"node": 0})).expect("should run");
+
+        // A ray that misses the cube.
+        dispatch(
+            &mut s,
+            &r,
+            "selection.pick",
+            &json!({
+                "ray": {
+                    "origin": [0.0, 10.0, 0.0],
+                    "direction": [0.0, 1.0, 0.0],
+                }
+            }),
+        )
+        .expect("should run");
+        assert!(s.selection.is_empty(), "the selection was not cleared");
+    }
+
+    #[test]
+    fn a_pick_can_turn_an_object_on_and_off() {
+        let (mut s, r) = session_with_registry();
+        let ray = json!({"origin": [0.0, 10.0, 0.0], "direction": [0.0, -1.0, 0.0]});
+
+        dispatch(
+            &mut s,
+            &r,
+            "selection.pick",
+            &json!({"ray": ray, "mode": "toggle"}),
+        )
+        .expect("should run");
+        assert_eq!(s.selection.len(), 1, "the cube was not picked");
+
+        // The same ray turns it off again.
+        dispatch(
+            &mut s,
+            &r,
+            "selection.pick",
+            &json!({"ray": ray, "mode": "toggle"}),
+        )
+        .expect("should run");
+        assert!(s.selection.is_empty(), "the cube was not turned off");
+    }
+
+    #[test]
+    fn the_shading_can_be_changed() {
+        let (mut s, r) = session_with_registry();
+        assert_eq!(s.shading, ShadingMode::Material);
+
+        dispatch(
+            &mut s,
+            &r,
+            "viewport.setShading",
+            &json!({"mode": "wireframe"}),
+        )
+        .expect("should run");
+        assert_eq!(s.shading, ShadingMode::Wireframe);
+
+        // The shading is a view of the scene, so nothing is undone when
+        // it changes.
+        assert_eq!(s.undo_depth(), 0);
+    }
+
+    #[test]
+    fn a_shading_mode_that_does_not_exist_is_an_error() {
+        let (mut s, r) = session_with_registry();
+        let err = dispatch(
+            &mut s,
+            &r,
+            "viewport.setShading",
+            &json!({"mode": "nonsense"}),
+        )
+        .expect_err("should fail");
+        assert!(err.to_string().contains("no shading mode"), "{err}");
+        assert_eq!(s.shading, ShadingMode::Material);
     }
 
     #[test]

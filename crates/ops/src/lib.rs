@@ -9,7 +9,7 @@
 //! undo them by restoring the previous state.
 
 use alita_geom::{Transform, Vec3};
-use alita_mesh::{Face, Mesh};
+use alita_mesh::{Face, Mesh, edge_key};
 
 /// Why an operation could not be carried out.
 #[derive(Clone, Debug, PartialEq)]
@@ -210,20 +210,6 @@ fn faces_using_edge(mesh: &Mesh, a: u32, b: u32) -> Vec<usize> {
         }
     }
     out
-}
-
-/// A key identifying an edge by where its ends are, whatever their indices.
-///
-/// Positions are quantised so that points that are the same to within a
-/// fraction of a millimetre hash to the same key.
-fn edge_key(a: Vec3, b: Vec3) -> (glam::IVec3, glam::IVec3) {
-    let q = |p: Vec3| -> glam::IVec3 {
-        (p * 100_000.0).round().as_ivec3()
-    };
-    let (ka, kb) = (q(a), q(b));
-    // Put the key in a fixed order so the same edge always hashes the same way.
-    let ka_is_greater = ka.x > kb.x || (ka.x == kb.x && (ka.y > kb.y || (ka.y == kb.y && ka.z > kb.z)));
-    if ka_is_greater { (kb, ka) } else { (ka, kb) }
 }
 
 /// Subdivide every face of a mesh once.

@@ -15,7 +15,7 @@
 //! order it is drawn. The renderer draws the plan. Neither of them knows
 //! what a grid is.
 
-use alita_compose::{Camera, CanvasPlan, OverlayFlags, Pass, PassGeometry};
+use alita_compose::{Camera, CanvasPlan, OverlayFlags, Pass, PassGeometry, ShadingMode};
 use alita_scene::{EditState, NodeId, Scene};
 use alita_theme::Tokens;
 
@@ -42,6 +42,12 @@ pub struct CanvasState<'a> {
     ///
     /// It is set when the session is in edit mode.
     pub edit: Option<&'a EditState>,
+    /// How the scene is drawn.
+    ///
+    /// A layer draws over the scene, so it has to know how the scene is
+    /// being drawn: the outline of a selection and the wire of a selected
+    /// object say the same thing in two different ways.
+    pub shading: ShadingMode,
 }
 
 /// One thing drawn over the scene.
@@ -134,7 +140,7 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alita_compose::CanvasVertex;
+    use alita_compose::CanvasLine;
     use alita_geom::Vec3;
     use alita_scene::{EditState, ElementSelection, NodeId, default_scene};
     use alita_theme::Theme;
@@ -154,6 +160,7 @@ mod tests {
             tokens,
             flags,
             edit: None,
+            shading: ShadingMode::Material,
         }
     }
 
@@ -190,14 +197,15 @@ mod tests {
         let lines = &plan.pass(Pass::Overlay).lines;
 
         assert!(!lines.is_empty(), "the grid drew nothing");
-        for vertex in lines {
-            let position = vertex.position;
-            for value in [position[0], position[2]] {
-                let steps = value / finest;
-                assert!(
-                    (steps - steps.round()).abs() < 1e-3,
-                    "a line sits at {value}, which is not a multiple of {finest}"
-                );
+        for line in lines {
+            for position in [line.start, line.end] {
+                for value in [position[0], position[2]] {
+                    let steps = value / finest;
+                    assert!(
+                        (steps - steps.round()).abs() < 1e-3,
+                        "a line sits at {value}, which is not a multiple of {finest}"
+                    );
+                }
             }
         }
     }
@@ -238,15 +246,93 @@ mod tests {
         // The outline is of the object, so it sits inside the object's own
         // bounds. The default cube is two units across and centred on the
         // origin.
-        for vertex in lines {
-            let position = vertex.position;
-            assert!(
-                position[0].abs() <= 1.5
-                    && position[1].abs() <= 1.5
-                    && position[2].abs() <= 1.5,
-                "the outline leaves the object: {position:?}"
-            );
+        for line in lines {
+            for position in [line.start, line.end] {
+                assert!(
+                    position[0].abs() <= 1.5
+                        && position[1].abs() <= 1.5
+                        && position[2].abs() <= 1.5,
+                    "the outline leaves the object: {position:?}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn the_selection_is_outlined_and_not_drawn_as_a_wireframe() {
+        let scene = default_scene();
+        let tokens = Theme::StudioDark.tokens();
+        let camera = Camera::default();
+        let mut canvas = Canvas::new();
+
+        let selection = scene.roots().to_vec();
+        let mut state = state(&scene, &camera, &tokens, OverlayFlags::default());
+        state.selection = &selection;
+
+        let plan = canvas.build(&state);
+        let lines = &plan.pass(Pass::Gizmo).lines;
+        assert!(!lines.is_empty(), "the selection was not outlined");
+
+        // The outline of the cube is the six edges around it, so it is
+        // shorter than the twelve edges of the cube.
+        let cube = scene.roots()[0];
+        let mesh = scene
+            .node(cube)
+            .and_then(|n| n.mesh.as_ref())
+            .expect("the cube has a mesh");
+        let drawn = lines.len();
+        assert!(
+            drawn < mesh.edges().len(),
+            "the selection was drawn as a wireframe: {drawn} lines for {} edges",
+            mesh.edges().len()
+        );
+    }
+
+    #[test]
+    fn the_outline_of_the_selection_follows_the_camera() {
+        let scene = default_scene();
+        let tokens = Theme::StudioDark.tokens();
+        let mut canvas = Canvas::new();
+
+        let selection = scene.roots().to_vec();
+        let front = Camera::default();
+        let mut near = state(&scene, &front, &tokens, OverlayFlags::default());
+        near.selection = &selection;
+        let first = canvas.build(&near).pass(Pass::Gizmo).lines.clone();
+
+        // The camera moves to another corner of the cube, so the outline
+        // is a different set of edges. A cube looks the same from the
+        // opposite corner, so the camera has to end up somewhere else.
+        let camera = Camera::orbit(Vec3::new(6.0, 5.0, -7.0), Vec3::ZERO);
+        let mut far = state(&scene, &camera, &tokens, OverlayFlags::default());
+        far.selection = &selection;
+        let second = canvas.build(&far).pass(Pass::Gizmo).lines.clone();
+
+        assert!(
+            first != second,
+            "the outline did not follow the camera"
+        );
+    }
+
+    #[test]
+    fn the_wireframe_shading_leaves_the_outline_to_the_wire() {
+        // In the wireframe the wire of the selected object is already in
+        // the selection colour, so the outline is not drawn again.
+        let scene = default_scene();
+        let tokens = Theme::StudioDark.tokens();
+        let camera = Camera::default();
+        let mut canvas = Canvas::new();
+
+        let selection = scene.roots().to_vec();
+        let mut state = state(&scene, &camera, &tokens, OverlayFlags::default());
+        state.selection = &selection;
+        state.shading = ShadingMode::Wireframe;
+
+        let plan = canvas.build(&state);
+        let lines = &plan.pass(Pass::Gizmo).lines;
+        // Only the marker at the origin is drawn, and a marker is three
+        // lines.
+        assert_eq!(lines.len(), 3, "the outline was drawn over the wireframe");
     }
 
     #[test]
@@ -286,12 +372,12 @@ mod tests {
 
             fn sync(&mut self, _state: &CanvasState<'_>) {
                 self.geometry = PassGeometry::default();
-                for x in [0.0, 1.0] {
-                    self.geometry.lines.push(CanvasVertex {
-                        position: [x, 0.0, 0.0],
-                        color: [1.0, 1.0, 1.0, 1.0],
-                    });
-                }
+                self.geometry.lines.push(CanvasLine {
+                    start: [0.0, 0.0, 0.0],
+                    end: [1.0, 0.0, 0.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    width: 1.0,
+                });
             }
 
             fn geometry(&self) -> &PassGeometry {
@@ -313,6 +399,33 @@ mod tests {
             "the added layer drew nothing"
         );
         assert!(canvas.layer("marker").is_some());
+    }
+
+    #[test]
+    fn the_outline_is_bolder_than_the_grid() {
+        // The outline has to be seen at a glance, so it is drawn wider
+        // than the grid it stands in front of.
+        let scene = default_scene();
+        let tokens = Theme::StudioDark.tokens();
+        let camera = Camera::default();
+        let mut canvas = Canvas::new();
+
+        let selection = scene.roots().to_vec();
+        let mut state = state(&scene, &camera, &tokens, OverlayFlags::default());
+        state.selection = &selection;
+
+        let plan = canvas.build(&state);
+        let grid = &plan.pass(Pass::Overlay).lines;
+        let outline = &plan.pass(Pass::Gizmo).lines;
+        assert!(!grid.is_empty(), "the grid drew nothing");
+        assert!(!outline.is_empty(), "the selection was not outlined");
+
+        let grid_width = grid.iter().map(|l| l.width).fold(f32::INFINITY, f32::min);
+        let outline_width = outline.iter().map(|l| l.width).fold(f32::INFINITY, f32::min);
+        assert!(
+            outline_width > grid_width,
+            "the outline is {outline_width} pixels wide and the grid is {grid_width}"
+        );
     }
 
     #[test]

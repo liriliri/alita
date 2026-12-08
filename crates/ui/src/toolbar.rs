@@ -4,6 +4,9 @@
 //! saving it, and putting the camera where the model can be seen. Every one
 //! of them is a command of the engine, so the command line does the same
 //! thing and the window changes nothing in the model itself.
+//!
+//! The shading modes are not here: they sit in the corner of the viewport,
+//! where Blender has them as well.
 
 use super::AlitaApp;
 use egui::RichText;

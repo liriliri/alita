@@ -20,11 +20,30 @@
 use std::sync::Arc;
 
 use alita_compose::{
-    Camera, CanvasPlan, CanvasVertex, MaterialParams, MaterialTextures, Pass, PictureKind, PlanTexture,
-    RenderPlan, Vertex,
+    CanvasLine, CanvasPlan, CanvasVertex, MaterialParams, MaterialTextures, Pass, PictureKind,
+    PlanTexture, RenderPlan, Vertex,
 };
+use alita_geom::Mat4;
 use alita_scene::{DecodedImage, Filter, Wrap};
 use wgpu::util::DeviceExt;
+
+mod band;
+
+use band::{Band, band_of};
+
+/// How many samples each pixel of the picture holds.
+///
+/// The picture is drawn with more than one sample per pixel and the
+/// samples are resolved into the picture that is shown, so that the edges
+/// of the things in it are smooth. This is what the viewport of Blender
+/// does, and it is the difference between a picture and a staircase.
+const SAMPLES: u32 = 4;
+
+/// How many corners a band of a line has.
+///
+/// The band is drawn as two triangles: the two ends of the line, each of
+/// them on either side of it.
+const BAND_CORNERS: u32 = 6;
 
 /// The uniform buffer the shader reads.
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -198,6 +217,78 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// The shader the canvas lines are drawn with.
+///
+/// A line is a band of a fixed number of pixels, and the corners of the
+/// band are worked out on the computer, where the camera is. So the shader
+/// only has to say which corner of the band a vertex is, and how soft the
+/// edge of the line is.
+///
+/// The two ends of the line are carried from the vertex stage as they are,
+/// without being blended between the corners of the band, because they are
+/// the same for the whole line and the softness of its edge is worked out
+/// from them.
+const CANVAS_LINE_SHADER: &str = r#"
+struct BandInput {
+    @location(0) a: vec4<f32>,
+    @location(1) b: vec4<f32>,
+    @location(2) c: vec4<f32>,
+    @location(3) d: vec4<f32>,
+    @location(4) start: vec2<f32>,
+    @location(5) end: vec2<f32>,
+    @location(6) color: vec4<f32>,
+    @location(7) half_width: f32,
+};
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) start: vec2<f32>,
+    @location(1) @interpolate(flat) end: vec2<f32>,
+    @location(2) @interpolate(flat) color: vec4<f32>,
+    @location(3) @interpolate(flat) half_width: f32,
+};
+
+@vertex
+fn vertex_main(@builtin(vertex_index) index: u32, input: BandInput) -> VertexOutput {
+    var out: VertexOutput;
+    // The corners of the band, in the order they are drawn in: the two
+    // ends of the line, each of them on either side of it, so that the
+    // band is two triangles.
+    var corners = array<vec4<f32>, 6>(
+        input.a, input.b, input.c,
+        input.c, input.b, input.d,
+    );
+    out.position = corners[index];
+    out.start = input.start;
+    out.end = input.end;
+    out.color = input.color;
+    out.half_width = input.half_width;
+    return out;
+}
+
+/// How far a point is from a line, in pixels.
+fn distance_to_line(point: vec2<f32>, start: vec2<f32>, end: vec2<f32>) -> f32 {
+    let along = end - start;
+    let length_squared = dot(along, along);
+    var t = 0.0;
+    if (length_squared > 0.0) {
+        t = clamp(dot(point - start, along) / length_squared, 0.0, 1.0);
+    }
+    return distance(point, start + along * t);
+}
+
+@fragment
+fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    // The edge of a line is soft, so that it looks like a line and not
+    // like a row of stairs.
+    let half = max(input.half_width, 0.01);
+    let fade = min(1.0, half * 0.5);
+    let away = distance_to_line(input.position.xy, input.start, input.end);
+    let alpha = 1.0 - smoothstep(half - fade, half, away);
+    return vec4<f32>(input.color.rgb, input.color.a * alpha);
+}
+"#;
+
 /// The shader that puts the finished picture on the screen.
 ///
 /// It draws one triangle that covers the whole target and samples the
@@ -245,8 +336,15 @@ pub struct Renderer {
     pub scene_pipeline: wgpu::RenderPipeline,
     /// The pipeline that draws the canvas lines.
     pub canvas_line_pipeline: wgpu::RenderPipeline,
+    /// The pipeline that draws the lines of the gizmo pass.
+    ///
+    /// They are drawn over everything else, so they are not tested against
+    /// the depth of the scene.
+    pub canvas_gizmo_pipeline: wgpu::RenderPipeline,
     /// The pipeline that draws the canvas triangles.
     pub canvas_triangle_pipeline: wgpu::RenderPipeline,
+    /// The pipeline that draws the triangles of the gizmo pass.
+    pub canvas_gizmo_triangle_pipeline: wgpu::RenderPipeline,
     /// The pipeline that puts the finished picture on the screen.
     pub blit_pipeline: wgpu::RenderPipeline,
     /// The layout the scene pipelines share.
@@ -271,8 +369,15 @@ pub struct Renderer {
     /// The sampler the blit uses.
     pub sampler: wgpu::Sampler,
     /// The offscreen texture the scene is drawn into.
+    ///
+    /// It holds the samples of the picture: it is what the scene is drawn
+    /// into, and the samples are resolved into [Renderer::color_texture].
+    pub sample_texture: wgpu::Texture,
+    /// The view onto the offscreen texture the samples are drawn into.
+    pub sample_view: wgpu::TextureView,
+    /// The texture the finished picture is in.
     pub color_texture: wgpu::Texture,
-    /// The view onto the offscreen texture.
+    /// The view onto the finished picture.
     pub color_view: wgpu::TextureView,
     /// The depth buffer for the offscreen target.
     pub depth_texture: wgpu::Texture,
@@ -371,6 +476,10 @@ impl Renderer {
         let canvas_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("alita canvas shader"),
             source: wgpu::ShaderSource::Wgsl(CANVAS_SHADER.into()),
+        });
+        let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("alita canvas line shader"),
+            source: wgpu::ShaderSource::Wgsl(CANVAS_LINE_SHADER.into()),
         });
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("alita blit shader"),
@@ -642,7 +751,7 @@ impl Renderer {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: multisample_state(),
             multiview_mask: None,
             cache: None,
         });
@@ -650,109 +759,31 @@ impl Renderer {
         // The canvas is drawn over the scene. It never writes to the depth
         // buffer: it is tested against the depth of the scene, so the things
         // in front hide it, and the things it draws never hide anything.
-        let canvas_line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("alita canvas line pipeline"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("alita canvas layout"),
-                bind_group_layouts: &[
-                    Some(&bind_group_layout),
-                    Some(&texture_bind_group_layout),
-                    Some(&texture_bind_group_layout),
-                    Some(&texture_bind_group_layout),
-                ],
-                immediate_size: 0,
-            })),
-            vertex: wgpu::VertexState {
-                module: &canvas_shader,
-                entry_point: Some("vertex_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<CanvasVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3,
-                        1 => Float32x4,
-                    ],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &canvas_shader,
-                entry_point: Some("fragment_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
+        // The layout the canvas pipelines share.
+        let canvas_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("alita canvas layout"),
+            bind_group_layouts: &[
+                Some(&bind_group_layout),
+                Some(&texture_bind_group_layout),
+                Some(&texture_bind_group_layout),
+                Some(&texture_bind_group_layout),
+            ],
+            immediate_size: 0,
         });
 
-        let canvas_triangle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("alita canvas triangle pipeline"),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("alita canvas layout"),
-                bind_group_layouts: &[
-                    Some(&bind_group_layout),
-                    Some(&texture_bind_group_layout),
-                    Some(&texture_bind_group_layout),
-                    Some(&texture_bind_group_layout),
-                ],
-                immediate_size: 0,
-            })),
-            vertex: wgpu::VertexState {
-                module: &canvas_shader,
-                entry_point: Some("vertex_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<CanvasVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3,
-                        1 => Float32x4,
-                    ],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &canvas_shader,
-                entry_point: Some("fragment_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        // The lines of the canvas are drawn as bands: each line is a
+        // rectangle of a fixed number of pixels, with soft edges. The
+        // corners of the band are worked out on the computer, so every
+        // line is one instance of the same shape.
+        let canvas_line_pipeline =
+            create_line_pipeline(&device, &canvas_layout, &line_shader, format, false);
+        let canvas_gizmo_pipeline =
+            create_line_pipeline(&device, &canvas_layout, &line_shader, format, true);
+
+        let canvas_triangle_pipeline =
+            create_triangle_pipeline(&device, &canvas_layout, &canvas_shader, format, false);
+        let canvas_gizmo_triangle_pipeline =
+            create_triangle_pipeline(&device, &canvas_layout, &canvas_shader, format, true);
 
         let blit_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -814,7 +845,8 @@ impl Renderer {
             ..Default::default()
         });
 
-        let (color_texture, color_view) = Self::create_color(&device, format, width, height);
+        let (sample_texture, sample_view, color_texture, color_view) =
+            Self::create_color(&device, format, width, height);
         let (depth_texture, depth_view) = Self::create_depth(&device, width, height);
         let blit_bind_group = Self::create_blit_bind_group(
             &device,
@@ -829,7 +861,9 @@ impl Renderer {
             format,
             scene_pipeline,
             canvas_line_pipeline,
+            canvas_gizmo_pipeline,
             canvas_triangle_pipeline,
+            canvas_gizmo_triangle_pipeline,
             blit_pipeline,
             bind_group_layout,
             texture_bind_group_layout,
@@ -840,6 +874,8 @@ impl Renderer {
             globals_buffer,
             globals_bind_group,
             sampler,
+            sample_texture,
+            sample_view,
             color_texture,
             color_view,
             depth_texture,
@@ -851,20 +887,37 @@ impl Renderer {
         }
     }
 
-    /// Create the offscreen colour target for a size.
+    /// Create the offscreen colour targets for a size.
+    ///
+    /// The first is the one the scene is drawn into: it holds the samples
+    /// of every pixel. The second is the one the samples are resolved
+    /// into, and it is the picture that is shown.
     fn create_color(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
-    ) -> (wgpu::Texture, wgpu::TextureView) {
+    ) -> (wgpu::Texture, wgpu::TextureView, wgpu::Texture, wgpu::TextureView) {
+        let size = wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("alita scene target"),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
+            size,
+            mip_level_count: 1,
+            sample_count: SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+
+        let resolved = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("alita scene picture"),
+            size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -872,8 +925,8 @@ impl Renderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let view = texture.create_view(&Default::default());
-        (texture, view)
+        let resolved_view = resolved.create_view(&Default::default());
+        (texture, view, resolved, resolved_view)
     }
 
     /// Create the depth buffer for a size.
@@ -886,7 +939,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: SAMPLES,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -926,7 +979,8 @@ impl Renderer {
         if self.size == [width, height] {
             return;
         }
-        let (color_texture, color_view) = Self::create_color(&self.device, self.format, width, height);
+        let (sample_texture, sample_view, color_texture, color_view) =
+            Self::create_color(&self.device, self.format, width, height);
         let (depth_texture, depth_view) = Self::create_depth(&self.device, width, height);
         self.blit_bind_group = Self::create_blit_bind_group(
             &self.device,
@@ -934,6 +988,8 @@ impl Renderer {
             &color_view,
             &self.sampler,
         );
+        self.sample_texture = sample_texture;
+        self.sample_view = sample_view;
         self.color_texture = color_texture;
         self.color_view = color_view;
         self.depth_texture = depth_texture;
@@ -942,9 +998,9 @@ impl Renderer {
     }
 
     /// The globals the shader needs for a frame.
-    pub fn globals_for(&self, camera: &Camera, aspect: f32) -> Globals {
+    pub fn globals_for(&self, view_projection: &Mat4) -> Globals {
         Globals {
-            view_projection: camera.view_projection(aspect).to_cols_array_2d(),
+            view_projection: view_projection.to_cols_array_2d(),
             light_direction: [-0.4, 0.8, 0.45],
             ambient: 0.25,
         }
@@ -963,9 +1019,24 @@ impl Renderer {
         self.resize(width, height);
 
         let aspect = width as f32 / height as f32;
-        let globals = self.globals_for(&plan.camera, aspect);
+        // The picture is drawn with this matrix, and the lines of the
+        // canvas are put through it as well, so that they sit on it.
+        let view_projection = plan.camera.view_projection(aspect);
+        let globals = self.globals_for(&view_projection);
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
+
+        // The lines are drawn as bands: each one is a rectangle of a fixed
+        // number of pixels, with soft edges. The camera and the viewport
+        // say where a line is and how wide it is there.
+        let viewport = [width as f32, height as f32];
+        let near = plan.camera.near;
+        let bands_of = |lines: &[CanvasLine]| -> Vec<Band> {
+            lines
+                .iter()
+                .filter_map(|line| band_of(line, &view_projection, viewport, near))
+                .collect()
+        };
 
         // The pictures of the materials are given to the GPU. The ones
         // that were given last time are used again when they are the same.
@@ -975,35 +1046,61 @@ impl Renderer {
         // the GPU is never reading a buffer that has been freed.
         self.frame_buffers.clear();
         let mut draws: Vec<(wgpu::Buffer, u32, MaterialTextures)> = Vec::new();
+        let mut wires: Vec<(wgpu::Buffer, u32)> = Vec::new();
         for item in &plan.items {
-            if item.vertices.is_empty() || item.indices.is_empty() {
-                continue;
+            if !item.vertices.is_empty() && !item.indices.is_empty() {
+                let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("alita vertices"),
+                    contents: bytemuck::cast_slice(&item.vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                self.frame_buffers.push(buffer.clone());
+                draws.push((buffer, item.indices.len() as u32, item.textures));
             }
-            let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("alita vertices"),
-                contents: bytemuck::cast_slice(&item.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            self.frame_buffers.push(buffer.clone());
-            draws.push((buffer, item.indices.len() as u32, item.textures));
+            // The wireframe is the edges of the mesh, and they are drawn
+            // where the surfaces would be.
+            if !item.edges.is_empty() {
+                let bands = bands_of(&item.edges);
+                if bands.is_empty() {
+                    continue;
+                }
+                let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("alita wireframe"),
+                    contents: bytemuck::cast_slice(&bands),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                self.frame_buffers.push(buffer.clone());
+                wires.push((buffer, bands.len() as u32));
+            }
         }
 
         // The canvas is uploaded pass by pass, because each pass has its
         // own place in the drawing order.
-        let mut canvas_draws: Vec<(bool, wgpu::Buffer, u32)> = Vec::new();
+        let mut canvas_lines: Vec<(bool, wgpu::Buffer, u32)> = Vec::new();
+        let mut canvas_triangles: Vec<(bool, wgpu::Buffer, u32)> = Vec::new();
         for pass in Pass::ALL {
             let geometry = canvas.pass(pass);
-            for (vertices, is_line) in [(&geometry.lines, true), (&geometry.triangles, false)] {
-                if vertices.is_empty() {
-                    continue;
-                }
+            // The gizmo pass is drawn over everything else, so what it draws
+            // is not tested against the depth of the scene.
+            let over_everything = pass == Pass::Gizmo;
+            let bands = bands_of(&geometry.lines);
+            if !bands.is_empty() {
                 let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("alita canvas"),
-                    contents: bytemuck::cast_slice(vertices),
+                    label: Some("alita canvas lines"),
+                    contents: bytemuck::cast_slice(&bands),
                     usage: wgpu::BufferUsages::VERTEX,
                 });
                 self.frame_buffers.push(buffer.clone());
-                canvas_draws.push((is_line, buffer, vertices.len() as u32));
+                canvas_lines.push((over_everything, buffer, bands.len() as u32));
+            }
+            if !geometry.triangles.is_empty() {
+                let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("alita canvas"),
+                    contents: bytemuck::cast_slice(&geometry.triangles),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                self.frame_buffers.push(buffer.clone());
+                canvas_triangles.push((over_everything, buffer, geometry.triangles.len() as u32));
             }
         }
 
@@ -1017,9 +1114,11 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("alita scene pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
+                    // The scene is drawn into the samples, and the samples
+                    // are resolved into the picture that is shown.
+                    view: &self.sample_view,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: Some(&self.color_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: plan.background[0] as f64,
@@ -1069,14 +1168,38 @@ impl Renderer {
                 pass.draw(0..*count, 0..1);
             }
 
+            // The wireframe is drawn where the surfaces would be. Its lines
+            // carry their own colour and read no picture, so the white one
+            // is bound.
+            if !wires.is_empty() {
+                pass.set_bind_group(1, &self.white_bind_group, &[]);
+                pass.set_bind_group(2, &self.numbers_bind_group, &[]);
+                pass.set_bind_group(3, &self.flat_normal_bind_group, &[]);
+                pass.set_pipeline(&self.canvas_line_pipeline);
+                for (buffer, count) in &wires {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..BAND_CORNERS, 0..*count);
+                }
+            }
+
             // The canvas goes over the scene, in the order of its passes. It
             // draws no picture, so the white one is bound.
             pass.set_bind_group(1, &self.white_bind_group, &[]);
             pass.set_bind_group(2, &self.numbers_bind_group, &[]);
             pass.set_bind_group(3, &self.flat_normal_bind_group, &[]);
-            for (is_line, buffer, count) in &canvas_draws {
-                let pipeline = if *is_line {
+            for (over_everything, buffer, count) in &canvas_lines {
+                let pipeline = if *over_everything {
+                    &self.canvas_gizmo_pipeline
+                } else {
                     &self.canvas_line_pipeline
+                };
+                pass.set_pipeline(pipeline);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..BAND_CORNERS, 0..*count);
+            }
+            for (over_everything, buffer, count) in &canvas_triangles {
+                let pipeline = if *over_everything {
+                    &self.canvas_gizmo_triangle_pipeline
                 } else {
                     &self.canvas_triangle_pipeline
                 };
@@ -1363,6 +1486,161 @@ impl Renderer {
 
 }
 
+/// The pipeline that draws the canvas lines.
+///
+/// A line is a band of a fixed number of pixels, with soft edges, and the
+/// corners of the band are worked out on the computer, so every line is
+/// one instance of the same shape.
+fn create_line_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    over_everything: bool,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(if over_everything {
+            "alita canvas gizmo line pipeline"
+        } else {
+            "alita canvas line pipeline"
+        }),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vertex_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Band>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &band_attributes(),
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fragment_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(depth_of(over_everything)),
+        multisample: multisample_state(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// The pipeline that draws the canvas triangles.
+///
+/// No layer draws triangles yet: the canvas is a set of lines. The path is
+/// here for the layer that will draw a filled shape.
+fn create_triangle_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    format: wgpu::TextureFormat,
+    over_everything: bool,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(if over_everything {
+            "alita canvas gizmo triangle pipeline"
+        } else {
+            "alita canvas triangle pipeline"
+        }),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vertex_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<CanvasVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x3,
+                    1 => Float32x4,
+                ],
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fragment_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(depth_of(over_everything)),
+        multisample: multisample_state(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// The attributes of a band, in the order the shader reads them.
+///
+/// The order is the order of the fields of [Band]: the test holds the two
+/// to each other, so that a field moved in the band does not quietly
+/// change what the shader reads.
+fn band_attributes() -> [wgpu::VertexAttribute; 8] {
+    wgpu::vertex_attr_array![
+        0 => Float32x4,
+        1 => Float32x4,
+        2 => Float32x4,
+        3 => Float32x4,
+        4 => Float32x2,
+        5 => Float32x2,
+        6 => Float32x4,
+        7 => Float32,
+    ]
+}
+
+/// The samples of the picture.
+///
+/// The picture is drawn with more than one sample per pixel, so that the
+/// edges of the things in it are smooth.
+fn multisample_state() -> wgpu::MultisampleState {
+    wgpu::MultisampleState {
+        count: SAMPLES,
+        mask: !0,
+        alpha_to_coverage_enabled: false,
+    }
+}
+
+/// The depth rule of the canvas.
+///
+/// The canvas never writes to the depth buffer. The gizmo pass is drawn
+/// over everything else, so it is not tested against the depth of the
+/// scene at all: the things standing in front do not hide it. The other
+/// passes are tested against it, so that the grid disappears behind the
+/// things of the scene.
+fn depth_of(over_everything: bool) -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: Some(false),
+        depth_compare: Some(if over_everything {
+            wgpu::CompareFunction::Always
+        } else {
+            wgpu::CompareFunction::LessEqual
+        }),
+        stencil: Default::default(),
+        bias: Default::default(),
+    }
+}
+
 /// Why the renderer could not start.
 #[derive(Debug)]
 pub enum RendererError {
@@ -1408,6 +1686,7 @@ pub fn reference_shade(material: &MaterialParams, normal: alita_geom::Vec3) -> [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alita_compose::Camera;
 
     #[test]
     fn the_globals_hold_the_camera_matrix() {
@@ -1422,10 +1701,45 @@ mod tests {
     }
 
     #[test]
+    fn the_attributes_of_a_band_match_its_fields() {
+        // The shader reads a band by the order of its fields, so the two
+        // have to agree. A field moved in the band would otherwise be read
+        // as the wrong thing, and nothing would say so.
+        let attributes = band_attributes();
+        let corner = std::mem::size_of::<[f32; 4]>();
+        let corners = std::mem::offset_of!(Band, corners);
+        let expected = [
+            corners,
+            corners + corner,
+            corners + 2 * corner,
+            corners + 3 * corner,
+            std::mem::offset_of!(Band, start),
+            std::mem::offset_of!(Band, end),
+            std::mem::offset_of!(Band, color),
+            std::mem::offset_of!(Band, half_width),
+        ];
+        for (attribute, offset) in attributes.iter().zip(expected.iter()) {
+            assert_eq!(
+                attribute.offset as usize, *offset,
+                "the attribute at {} is at the wrong place",
+                attribute.shader_location
+            );
+        }
+        // The last attribute has to fit inside the band.
+        let last = attributes.last().expect("the band has attributes");
+        assert!(
+            last.offset as usize + last.format.size() as usize <= std::mem::size_of::<Band>(),
+            "the band is too small for its attributes"
+        );
+    }
+
+    #[test]
     fn the_shaders_have_the_expected_entries() {
         assert!(SCENE_SHADER.contains("vertex_main"));
         assert!(SCENE_SHADER.contains("fragment_main"));
         assert!(CANVAS_SHADER.contains("vertex_main"));
+        assert!(CANVAS_LINE_SHADER.contains("vertex_main"));
+        assert!(CANVAS_LINE_SHADER.contains("fragment_main"));
         assert!(BLIT_SHADER.contains("fragment_main"));
     }
 }

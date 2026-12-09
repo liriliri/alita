@@ -86,7 +86,7 @@ fn button(ui: &mut Ui, mode: ShadingMode, current: bool, tokens: &Tokens) -> boo
     } else if response.hovered() {
         // A button under the pointer is filled in with the colour of the
         // fields, so it is clear that it can be pressed.
-        painter.rect_filled(rect, 4.0, color(tokens.field));
+        painter.rect_filled(rect, 4.0, color(tokens.hover));
     }
 
     // The ball is the colour of the text, or the colour that reads on the

@@ -67,19 +67,22 @@ pub fn apply(ctx: &Context, theme: Theme) {
         expansion: 0.0,
     };
     visuals.widgets.hovered = WidgetVisuals {
-        bg_fill: color(t.field),
-        weak_bg_fill: color(t.surface_raised.mix(t.accent, 0.16)),
-        bg_stroke: Stroke::new(1.0, color(t.accent)),
+        bg_fill: color(t.hover),
+        weak_bg_fill: color(t.surface_raised),
+        bg_stroke: Stroke::new(1.0, color(t.accent_soft)),
         corner_radius: radius,
         fg_stroke: Stroke::new(1.0, color(t.text)),
         expansion: 0.0,
     };
+    // The text of a pressed widget is the ordinary text colour, and
+    // not the colour that reads on the accent: egui takes the colour of
+    // strong text from here, and strong text is text on the panel.
     visuals.widgets.active = WidgetVisuals {
-        bg_fill: color(t.field),
+        bg_fill: color(t.pressed),
         weak_bg_fill: color(t.accent),
         bg_stroke: Stroke::new(1.0, color(t.accent)),
         corner_radius: radius,
-        fg_stroke: Stroke::new(1.0, color(t.accent_text())),
+        fg_stroke: Stroke::new(1.0, color(t.text)),
         expansion: 0.0,
     };
     visuals.widgets.open = visuals.widgets.hovered;

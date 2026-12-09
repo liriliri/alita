@@ -31,14 +31,20 @@ use egui::{Context, Key, Vec2};
 use std::sync::{Arc, Mutex};
 
 pub mod theme;
+mod icons;
+mod inspector;
 mod panels;
 mod plan;
 mod shading;
+mod status_bar;
+mod title;
 mod toolbar;
+mod tree;
 mod viewport;
 
 use plan::PlanCache;
 
+pub use title::window_title;
 pub use viewport::viewport_size;
 
 /// The state the UI keeps between frames.
@@ -60,6 +66,11 @@ pub struct AlitaApp {
     /// The styles are only written when the theme changes, because writing
     /// them marks the whole window as needing a repaint.
     applied_theme: Option<Theme>,
+    /// The title the window was last given.
+    ///
+    /// The title follows the document, and it is only written when it
+    /// changes, because writing it asks for a redraw of the title bar.
+    applied_title: Option<String>,
     /// The renderer that draws the scene. It is shared with the paint
     /// callback, which runs while egui's render pass is open.
     renderer: Arc<Mutex<Option<Renderer>>>,
@@ -99,6 +110,7 @@ impl AlitaApp {
             canvas: Canvas::new(),
             theme: Theme::StudioDark,
             applied_theme: None,
+            applied_title: None,
             renderer: Arc::new(Mutex::new(None)),
             viewport: [1280, 720],
             viewport_rect: egui::Rect::NOTHING,
@@ -262,6 +274,9 @@ impl AlitaApp {
         // The theme is written here, so every way of drawing the window
         // draws it in the same palette.
         self.apply_theme(ui.ctx());
+
+        // The title of the window follows the document.
+        self.update_title(ui.ctx());
 
         // A model file dropped on the window is opened, which is the same
         // thing the Open button does.

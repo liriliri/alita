@@ -111,6 +111,18 @@ The workspace forbids unsafe code. If something needs it, that something
 belongs in its own crate with the narrowest possible surface, and it has to
 be argued for in the change.
 
+## No tests
+
+Do not write tests, and do not add a harness for them. The program is
+checked by being run: it builds, the layers hold, the clippy is quiet, and
+the picture it draws is looked at by the person who asked for the change.
+
+What the program is for is the picture it draws and the file it writes. A
+test that has to stand up a window and a model file to check those is a
+copy of the program rather than a check on it, and a test of one part of it
+stands for nothing the user can see. A test that passes while the window is
+wrong is worse than no test at all, because it is taken for proof.
+
 ## Before you finish
 
     cargo build --workspace

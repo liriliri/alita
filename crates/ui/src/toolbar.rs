@@ -5,11 +5,18 @@
 //! of them is a command of the engine, so the command line does the same
 //! thing and the window changes nothing in the model itself.
 //!
+//! The buttons are pictures rather than words, the way they are in most
+//! programs, and the picture says what the button does when the pointer is
+//! held over it.
+//!
+//! The name of the file is not here: it is in the title of the window.
+//!
 //! The shading modes are not here: they sit in the corner of the viewport,
 //! where Blender has them as well.
 
+use super::icons::{self, Icon};
 use super::AlitaApp;
-use egui::RichText;
+use egui::Ui;
 
 /// The file extensions a model file has.
 const MODEL_EXTENSIONS: &[&str] = &["glb", "gltf"];
@@ -19,50 +26,47 @@ impl AlitaApp {
     ///
     /// It is drawn before the other panels, so the viewport takes what is
     /// left of the window.
-    pub(super) fn top_panel(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn top_panel(&mut self, ui: &mut Ui) {
+        let tokens = self.theme.tokens();
         egui::containers::Panel::top("toolbar")
             .resizable(false)
+            .exact_size(38.0)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Open…").clicked() {
+                // The row is centred in the panel, so that the buttons are
+                // not stuck to the top of it.
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.add_space(6.0);
+
+                    let open = icons::button(ui, Icon::Open, true, &tokens)
+                        .on_hover_text("Open a model file  \u{b7}  file.open");
+                    if open.clicked() {
                         self.open_dialog();
                     }
 
                     // Saving without a file to save into would fail, so the
                     // button says so instead.
                     let has_file = self.session.document.is_some();
-                    let save = ui.add_enabled(has_file, egui::Button::new("Save"));
+                    let save = icons::button(ui, Icon::Save, has_file, &tokens)
+                        .on_hover_text("Save the model  \u{b7}  file.save");
                     if save.clicked() {
                         self.save_model();
                     }
 
-                    if ui.button("Save As…").clicked() {
+                    let save_as = icons::button(ui, Icon::SaveAs, true, &tokens)
+                        .on_hover_text("Save the model under another name  \u{b7}  file.save");
+                    if save_as.clicked() {
                         self.save_as_dialog();
                     }
 
+                    ui.add_space(6.0);
                     ui.separator();
+                    ui.add_space(6.0);
 
-                    if ui.button("Frame").clicked() {
+                    let frame = icons::button(ui, Icon::Frame, true, &tokens)
+                        .on_hover_text("Put the whole model in the view  \u{b7}  viewport.frame");
+                    if frame.clicked() {
                         self.run("viewport.frame");
-                    }
-
-                    ui.separator();
-
-                    // The file the window is working on, so it is clear
-                    // what is being looked at.
-                    match &self.session.document {
-                        Some(path) => {
-                            let path = std::path::Path::new(path);
-                            let name = path
-                                .file_name()
-                                .map(|name| name.to_string_lossy().to_string())
-                                .unwrap_or_else(|| path.to_string_lossy().to_string());
-                            ui.label(RichText::new(name).small().weak())
-                                .on_hover_text(path.to_string_lossy().to_string());
-                        }
-                        None => {
-                            ui.label(RichText::new("no file").small().weak());
-                        }
                     }
                 });
             });

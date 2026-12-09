@@ -97,9 +97,12 @@ fn options_from_args() -> Options {
 }
 
 /// The window options.
-fn native_options() -> eframe::NativeOptions {
+///
+/// The title of the window is the title of the document the command line
+/// names, so that the window says what it is working on from the start.
+fn native_options(settings: &Options) -> eframe::NativeOptions {
     let viewport = egui::ViewportBuilder::default()
-        .with_title("Alita")
+        .with_title(alita_ui::window_title(settings.model.as_deref()))
         .with_inner_size([1280.0, 720.0])
         .with_min_inner_size([900.0, 600.0]);
     eframe::NativeOptions {
@@ -112,7 +115,7 @@ fn main() -> eframe::Result {
     env_logger::init();
 
     let settings = options_from_args();
-    let options = native_options();
+    let options = native_options(&settings);
     eframe::run_native(
         "Alita",
         options,

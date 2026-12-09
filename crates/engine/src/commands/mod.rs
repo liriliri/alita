@@ -9,6 +9,7 @@ pub mod file;
 pub mod mesh;
 pub mod object;
 pub mod params;
+pub mod scene;
 pub mod selection;
 pub mod viewport;
 
@@ -29,6 +30,7 @@ pub fn tables() -> Vec<Table> {
         ("object", object::table),
         ("mesh", mesh::table),
         ("selection", selection::table),
+        ("scene", scene::table),
         ("edit", edit::table),
         ("viewport", viewport::table),
     ]

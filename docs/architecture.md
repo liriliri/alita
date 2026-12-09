@@ -33,9 +33,11 @@ not.
 The crates are split into files by what they hold, and the name of a file says
 what is in it. The engine keeps the session, the registry and the history in
 one file, and the commands in one file for each group they belong to: the
-file, the objects, the mesh, the selection, the edit and the view. The window
-keeps the app in one file, and the panels, the viewport, the picture cache,
-the shading buttons, the toolbar and the palette in files of their own. The
+file, the objects, the mesh, the selection, the scene, the edit and the view.
+The window keeps the app in one file, and the panels, the tree, the
+inspector, the status bar, the viewport, the picture cache, the icons, the
+shading buttons, the toolbar, the title and the palette in files of their
+own. The
 renderer keeps the renderer itself in one file, and the shaders, the
 pipelines, the offscreen target, the pictures of the materials, the frames
 and the readback in files of their own.
@@ -70,6 +72,53 @@ putting the camera where the model can be seen. They are commands as well —
 `file.open`, `file.save`, `viewport.frame` — so the command line does the
 same thing. The one part that is not a command is the file dialog that picks
 the path, because it only chooses an argument.
+
+The window is driven by an agent, so a button that only the window has is a
+button the agent cannot press. Every action the window offers has an id and
+a command behind it, and the window draws the command's result rather than
+keeping a state of its own.
+
+## The tree of objects
+
+The panel on the right holds a tree of the objects in the scene. A row that
+has children in it has a triangle in front of it, and the triangle opens and
+closes the rows under it. Clicking a row picks the object, which is the
+selection command the viewport uses as well.
+
+The tree is a view of the scene, like the camera and the overlays, so the
+nodes that are open sit in the session and not in the history: opening a node
+is not a change to the model and there is nothing to undo. It is a command
+all the same, `scene.setExpanded`, so that the command line can open the
+tree as well. A new document opens the whole tree, because a tree that is
+shut says nothing about what is in the file.
+
+The tree has no switch for showing and hiding an object. A model file does
+not say whether an object is to be drawn, so a switch in the tree would be a
+thing in the model that the file cannot hold, and the rule that the document
+is the model file would be broken. An object that is hidden is hidden in the
+scene, and it is the file that decides.
+
+## The pictures of the window
+
+The toolbar holds pictures rather than words, and the pictures are drawn by
+hand, the way the balls of the shading modes are drawn by hand. The window
+has no set of icons to draw them from, and a glyph that is a handful of
+lines is worth less than a dependency.
+
+Each icon is drawn on a grid of sixteen points across, so a shape is written
+as a handful of numbers rather than as a picture of a handful of numbers.
+
+## The title of the window
+
+The title of the window says which file the window is working on: the name
+of the file and the name of the program. It is a thing about the window and
+not about the model, so it is the window that sets it and not the engine,
+and the engine never hears of it.
+
+The title follows the document, so it changes when another file is opened
+or when the model is saved under another name. It is written to the window
+system only when it has changed, because writing it asks for the title bar
+to be drawn again.
 
 ## The canvas is a set of layers
 

@@ -135,14 +135,28 @@ pub struct Tokens {
     pub surface_raised: Rgb,
     /// The colour of the field a widget sits in: a text edit, a slider.
     pub field: Rgb,
+    /// The colour a widget takes when the pointer is over it.
+    pub hover: Rgb,
+    /// The colour a widget takes while it is being pressed.
+    pub pressed: Rgb,
     /// The colour of the text.
     pub text: Rgb,
     /// The colour of the quiet text: a label, a hint.
     pub text_dim: Rgb,
+    /// The colour of the glyphs.
+    ///
+    /// The glyphs are a little quieter than the text, so that a picture
+    /// of buttons does not shout over the words beside it.
+    pub icon: Rgb,
     /// The colour of the line between things.
     pub border: Rgb,
     /// The accent colour: the selection, the focus, the active tool.
     pub accent: Rgb,
+    /// The accent colour, laid thinly over the surface.
+    ///
+    /// It is what a row that is selected is filled in with, so that the
+    /// selection can be seen without the text on it losing its colour.
+    pub accent_soft: Rgb,
     /// The colour of a warning.
     pub warning: Rgb,
     /// The colour of an error.
@@ -190,69 +204,81 @@ impl Tokens {
     /// Near black surfaces and a violet accent.
     pub fn studio_dark() -> Self {
         Self {
-            background: Rgb::hex(0x16171c),
-            surface: Rgb::hex(0x1c1e24),
-            surface_raised: Rgb::hex(0x262830),
-            field: Rgb::hex(0x121317),
-            text: Rgb::hex(0xe6e7ea),
-            text_dim: Rgb::hex(0x9aa0ab),
-            border: Rgb::hex(0x2e313a),
-            accent: Rgb::hex(0x7c6cff),
-            warning: Rgb::hex(0xe0a458),
-            error: Rgb::hex(0xe06c75),
-            viewport_background: Rgb::hex(0x0e0f12),
+            background: Rgb::hex(0x111112),
+            surface: Rgb::hex(0x1a1a1c),
+            surface_raised: Rgb::hex(0x242428),
+            field: Rgb::hex(0x232326),
+            hover: Rgb::hex(0x2c2c30),
+            pressed: Rgb::hex(0x38383e),
+            text: Rgb::hex(0xececf0),
+            text_dim: Rgb::hex(0x96969e),
+            icon: Rgb::hex(0xc4c4cc),
+            border: Rgb::hex(0x28282c),
+            accent: Rgb::hex(0x8b7cf6),
+            accent_soft: Rgb::hex(0x2e2a43),
+            warning: Rgb::hex(0xf0be5a),
+            error: Rgb::hex(0xf06060),
+            viewport_background: Rgb::hex(0x0e0e0f),
             grid: Rgb::hex(0x3c414d),
             axis_x: Rgb::hex(0xd8575f),
             axis_y: Rgb::hex(0x7fb069),
             axis_z: Rgb::hex(0x5b8fd6),
             selection: Rgb::hex(0x9d92ff),
             wireframe: Rgb::hex(0x9aa0ab),
-            radius: 4,
-            radius_small: 3,
-            radius_large: 8,
+            radius: 6,
+            radius_small: 4,
+            radius_large: 12,
         }
     }
 
     /// The same system on light surfaces.
     pub fn studio_light() -> Self {
         Self {
-            background: Rgb::hex(0xf4f5f7),
-            surface: Rgb::hex(0xffffff),
+            background: Rgb::hex(0xf0f0f3),
+            surface: Rgb::hex(0xfcfcfd),
             surface_raised: Rgb::hex(0xffffff),
-            field: Rgb::hex(0xe9ebef),
-            text: Rgb::hex(0x1c1e24),
-            text_dim: Rgb::hex(0x646b78),
-            border: Rgb::hex(0xd6dae1),
-            accent: Rgb::hex(0x5b4ee0),
-            warning: Rgb::hex(0xb4791f),
-            error: Rgb::hex(0xc0392b),
-            viewport_background: Rgb::hex(0x1a1c20),
+            field: Rgb::hex(0xf2f2f5),
+            hover: Rgb::hex(0xe8e8ed),
+            pressed: Rgb::hex(0xdcdce2),
+            text: Rgb::hex(0x18181c),
+            text_dim: Rgb::hex(0x60606a),
+            icon: Rgb::hex(0x3c3c44),
+            border: Rgb::hex(0xdedee4),
+            accent: Rgb::hex(0x6c5ce7),
+            accent_soft: Rgb::hex(0xe8e5f9),
+            warning: Rgb::hex(0xbe8214),
+            error: Rgb::hex(0xd23c3c),
+            viewport_background: Rgb::hex(0xe2e2e6),
             grid: Rgb::hex(0x9aa3b0),
             axis_x: Rgb::hex(0xd04040),
             axis_y: Rgb::hex(0x4a9a3c),
             axis_z: Rgb::hex(0x3a72c8),
             selection: Rgb::hex(0x8b80ff),
             wireframe: Rgb::hex(0xa9b0bc),
-            radius: 4,
-            radius_small: 3,
-            radius_large: 8,
+            radius: 6,
+            radius_small: 4,
+            radius_large: 12,
         }
     }
 
     /// Very dark, with a cold blue accent and square corners.
     pub fn midnight() -> Self {
         Self {
-            background: Rgb::hex(0x0a0c11),
-            surface: Rgb::hex(0x10131a),
-            surface_raised: Rgb::hex(0x171b24),
-            field: Rgb::hex(0x0b0e14),
+            background: Rgb::hex(0x080a0e),
+            surface: Rgb::hex(0x0e1117),
+            surface_raised: Rgb::hex(0x151920),
+            field: Rgb::hex(0x090c11),
+            hover: Rgb::hex(0x1b212b),
+            pressed: Rgb::hex(0x242c38),
             text: Rgb::hex(0xdfe6f2),
             text_dim: Rgb::hex(0x7f8b9e),
-            border: Rgb::hex(0x1e2430),
+            icon: Rgb::hex(0xa8b4c6),
+            border: Rgb::hex(0x1b212c),
             accent: Rgb::hex(0x4ea1ff),
+            accent_soft: Rgb::hex(0x12233a),
             warning: Rgb::hex(0xd9a441),
             error: Rgb::hex(0xe05c62),
-            viewport_background: Rgb::hex(0x070809),
+            viewport_background: Rgb::hex(0x06080a),
             grid: Rgb::hex(0x2b3342),
             axis_x: Rgb::hex(0xe05c62),
             axis_y: Rgb::hex(0x74c07a),

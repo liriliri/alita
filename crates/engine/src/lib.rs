@@ -12,7 +12,7 @@
 pub mod commands;
 pub use commands::core_commands;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use alita_compose::{Camera, OverlayFlags, ShadingMode};
 use alita_geom::Transform;
@@ -165,6 +165,11 @@ pub struct Session {
     /// It is a view of the scene and not a part of it, like the overlays,
     /// so nothing is undone when it changes.
     pub shading: ShadingMode,
+    /// The nodes whose children the scene tree shows.
+    ///
+    /// The tree is a view of the scene and not a part of it, so this is
+    /// not in the history, like the overlays and the shading.
+    expanded: BTreeSet<NodeId>,
     /// The file the session is working on, if it is working on one.
     ///
     /// It is not part of the model, so it is not in the history.
@@ -193,36 +198,44 @@ impl Default for Session {
 impl Session {
     /// A session with a default scene in it.
     pub fn new() -> Self {
-        Self {
+        let mut session = Self {
             scene: alita_scene::default_scene(),
             selection: Vec::new(),
             camera: Camera::default(),
             overlays: OverlayFlags::default(),
             shading: ShadingMode::default(),
+            expanded: BTreeSet::new(),
             document: None,
             mode: EditMode::Object,
             edit: None,
             undo: Vec::new(),
             redo: Vec::new(),
             name_counters: HashMap::new(),
-        }
+        };
+        // The tree of a new scene is open, so that what is in it can be
+        // seen without asking for it.
+        session.expand_all();
+        session
     }
 
     /// A session with a given scene.
     pub fn with_scene(scene: Scene) -> Self {
-        Self {
+        let mut session = Self {
             scene,
             selection: Vec::new(),
             camera: Camera::default(),
             overlays: OverlayFlags::default(),
             shading: ShadingMode::default(),
+            expanded: BTreeSet::new(),
             document: None,
             mode: EditMode::Object,
             edit: None,
             undo: Vec::new(),
             redo: Vec::new(),
             name_counters: HashMap::new(),
-        }
+        };
+        session.expand_all();
+        session
     }
 
     /// How many steps can be undone.
@@ -233,6 +246,35 @@ impl Session {
     /// How many steps can be redone.
     pub fn redo_depth(&self) -> usize {
         self.redo.len()
+    }
+
+    /// Whether the children of a node are shown in the scene tree.
+    pub fn is_expanded(&self, id: NodeId) -> bool {
+        self.expanded.contains(&id)
+    }
+
+    /// Show the children of a node in the scene tree, or hide them.
+    pub fn set_expanded(&mut self, id: NodeId, expanded: bool) {
+        if expanded {
+            self.expanded.insert(id);
+        } else {
+            self.expanded.remove(&id);
+        }
+    }
+
+    /// Show the children of every node that has any.
+    pub fn expand_all(&mut self) {
+        let open: Vec<NodeId> = self
+            .scene
+            .ids()
+            .filter(|id| self.scene.node(*id).is_some_and(|n| !n.children.is_empty()))
+            .collect();
+        self.expanded = open.into_iter().collect();
+    }
+
+    /// Hide the children of every node.
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
     }
 
     /// Take a snapshot of the state, so it can be restored later.

@@ -11,6 +11,8 @@ by an agent, which calls the same commands the command line dispatches.
 
 - A scene of objects in a tree, each with a transform and its materials. A
   mesh may be made of several pieces, and each piece has its own material.
+  The window shows the tree, with a triangle in front of the rows that have
+  children: the triangle opens and closes them.
 - Polygonal meshes that keep their quads, so they stay editable. The
   renderer triangulates on the way out.
 - Modelling operations: extrude a face, subdivide, move, turn, scale, rename,
@@ -48,22 +50,27 @@ That opens the window. Give it a model file and it opens that:
 ## The window
 
     +----------------------------------------------------------------+
-    | Open…     Save     Save As…     Frame    model.glb             |
+    | (o) (o) (o) | (o)                                             |
     +----------------------+----o-----+-----------------------------+
-    |                                       | Scene                |
-    |                                       |   Cube 1             |
-    |             3D canvas                 |   Sphere 1           |
-    |                                       |                      |
-    |                                       | Selection            |
-    |                                       |   Cube 1             |
-    |                                       |   Position 1 0 0     |
-    |                                       |   Rotation 0 0 0     |
+    |                                       | v Scene                |
+    |                                       |   v [] Cube             |
+    |             3D canvas                 |     [] Sphere           |
+    |                                       |   v [] Lamp              |
+    |                                       |                         |
+    |                                       | v Selection            |
+    |                                       |   Cube 1               |
+    |                                       |   Position  1 0 0      |
+    |                                       |   Rotation  0 0 0      |
     +----------------------+---------------------------------------+
-    | 2 objects - 1 selected - undo 0 - Studio Dark                  |
+    | model.glb - 2 objects - 1 selected - undo 0 - Studio Dark       |
     +--------------------------------------------------------------+
 
-The toolbar opens a model file, saves it, and puts the camera where the whole
-model can be seen. A model file dropped on the window is opened the same way.
+The four buttons at the top are pictures rather than words, and the pointer
+says what each of them does. A folder opens a model file, a disk saves it, a
+disk with a pencil saves it under another name, and the four corners put the
+camera where the whole model can be seen. A model file dropped on the window
+is opened the same way. Which file is open is in the title of the window.
+
 The three balls in the top right corner of the viewport say how the scene is
 to be shaded: the edges of the meshes, the surfaces in the colour of their
 materials, or the surfaces with the pictures of their materials. The one in
@@ -82,9 +89,15 @@ The pointer does five things:
 - F frames the selection.
 
 The panel on the right holds the scene, what is selected and the transform of
-what is selected. The line along the bottom says how many objects there are,
-how many are selected, how deep the undo history is and which palette is in
-use.
+what is selected. The parts of it fold away, so that only what is of
+interest is shown. The scene is a tree: a row that has children in it has a
+triangle in front of it, and the triangle opens and closes the rows under it.
+Clicking a row picks the object.
+
+The line along the bottom says which file is open, how many objects there
+are, how many are selected, how deep the undo history is and which palette
+is in use. The title of the window says which file is open as well, and it
+follows the document when another file is opened.
 
 ## The command line
 

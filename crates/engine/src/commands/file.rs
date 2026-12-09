@@ -54,6 +54,9 @@ pub fn table() -> Vec<CommandSpec> {
                 s.push_undo();
                 s.scene = alita_scene::default_scene();
                 s.selection.clear();
+                // The tree of a new scene is open, so that what is in it
+                // can be seen without asking for it.
+                s.expand_all();
                 Ok(json!({"ok": true}))
             },
         },
@@ -100,6 +103,9 @@ fn read_document(session: &mut Session, path: &str) -> Result<Value> {
     session.mode = EditMode::Object;
     session.edit = None;
     session.document = Some(path.to_string());
+    // The tree of a new document is open, so that what is in the file can
+    // be seen without asking for it.
+    session.expand_all();
 
     let summary = session.summary();
     // How many of the objects have a picture on them. The renderer does not

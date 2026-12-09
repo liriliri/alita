@@ -9,6 +9,7 @@ use alita_compose::ShadingMode;
 use alita_theme::Tokens;
 use egui::{Color32, Painter, Pos2, Sense, Stroke, Ui, vec2};
 
+use super::ellipse;
 use super::theme::color;
 use super::AlitaApp;
 
@@ -115,11 +116,11 @@ fn wireframe_ball(painter: &Painter, centre: Pos2, radius: f32, ink: Color32) {
     painter.circle_stroke(centre, radius, stroke);
     // A meridian and the equator, so the ball looks like a ball.
     painter.add(egui::Shape::line(
-        ellipse(centre, radius * 0.42, radius, 16),
+        ring(centre, radius * 0.42, radius, 16),
         stroke,
     ));
     painter.add(egui::Shape::line(
-        ellipse(centre, radius, radius * 0.34, 16),
+        ring(centre, radius, radius * 0.34, 16),
         stroke,
     ));
 }
@@ -153,14 +154,9 @@ fn shade_of(ink: Color32) -> Color32 {
 }
 
 /// An ellipse, as a ring of points.
-fn ellipse(centre: Pos2, across: f32, up: f32, steps: usize) -> Vec<Pos2> {
-    (0..=steps)
-        .map(|step| {
-            let angle = step as f32 / steps as f32 * std::f32::consts::TAU;
-            Pos2::new(
-                centre.x + across * angle.cos(),
-                centre.y + up * angle.sin(),
-            )
-        })
+fn ring(centre: Pos2, across: f32, up: f32, steps: usize) -> Vec<Pos2> {
+    ellipse::points((centre.x, centre.y), across, up, steps)
+        .into_iter()
+        .map(|(x, y)| Pos2::new(x, y))
         .collect()
 }

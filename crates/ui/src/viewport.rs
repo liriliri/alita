@@ -53,6 +53,7 @@ impl AlitaApp {
     /// The panel has no frame, so the picture comes right up to the edges of
     /// the area the other panels leave: there is no padding around it.
     pub(super) fn central_panel(&mut self, ui: &mut egui::Ui) {
+        let text = self.text;
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let rect = ui.available_rect_before_wrap();
 
@@ -83,7 +84,7 @@ impl AlitaApp {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "Starting the renderer…",
+                    text.starting_renderer,
                     egui::FontId::proportional(16.0),
                     ui.visuals().weak_text_color(),
                 );

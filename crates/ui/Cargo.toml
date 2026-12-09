@@ -24,3 +24,4 @@ wgpu = { workspace = true }
 glam = { workspace = true }
 log = { workspace = true }
 rfd = { workspace = true }
+sys-locale = { workspace = true }

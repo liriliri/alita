@@ -26,17 +26,23 @@ use alita_canvas::{Canvas, CanvasState};
 use alita_compose::{Camera, CanvasPlan, RenderPlan};
 use alita_engine::{Registry, Session, dispatch};
 use alita_gpu::Renderer;
-use alita_theme::Theme;
+use alita_theme::{Appearance, Theme};
 use egui::{Context, Key, Vec2};
+use text::Text;
 use std::sync::{Arc, Mutex};
 
 pub mod theme;
+mod ellipse;
 mod icons;
 mod inspector;
+mod language;
 mod panels;
 mod plan;
+mod settings;
 mod shading;
+mod sidebar;
 mod status_bar;
+mod text;
 mod title;
 mod toolbar;
 mod tree;
@@ -44,8 +50,15 @@ mod viewport;
 
 use plan::PlanCache;
 
+pub use language::Language;
 pub use title::window_title;
 pub use viewport::viewport_size;
+
+/// How often the language of the machine is asked for again.
+///
+/// The machine may change its language while the window is open, and the
+/// question is asked of the system, so it is not asked every frame.
+const SYSTEM_LANGUAGE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The state the UI keeps between frames.
 pub struct AlitaApp {
@@ -59,8 +72,36 @@ pub struct AlitaApp {
     drag: Option<Drag>,
     /// The canvas: the layers drawn over the scene.
     canvas: Canvas,
-    /// The palette the window is drawn with.
+    /// How wide the column of sections of the sidebar is.
+    ///
+    /// It is a thing about the window and not about the model, so it
+    /// lives here and not in the session.
+    sidebar_width: f32,
+    /// The appearance the window is drawn with.
+    ///
+    /// It is a thing about the window and not about the model, so it
+    /// lives here and not in the session.
+    appearance: Appearance,
+    /// The palette the appearance is right now.
     theme: Theme,
+    /// Whether the settings window is open.
+    settings_open: bool,
+    /// The language the window is drawn in.
+    ///
+    /// It is a thing about the window and not about the model, so it
+    /// lives here and not in the session.
+    language: Language,
+    /// The language of the machine the window runs on.
+    ///
+    /// It is asked of the system now and then, because the machine may
+    /// change its language while the window is open.
+    system_language: Language,
+    /// When the language of the machine was last asked for.
+    last_language_check: std::time::Instant,
+    /// The words the window says.
+    ///
+    /// The table is a static one, so holding it costs nothing.
+    text: &'static Text,
     /// The theme that was last written into the egui context.
     ///
     /// The styles are only written when the theme changes, because writing
@@ -102,13 +143,21 @@ impl Default for AlitaApp {
 impl AlitaApp {
     /// A new app with the default scene.
     pub fn new() -> Self {
+        let system_language = Language::system();
         Self {
             session: Session::new(),
             registry: alita_engine::registry(),
             last_error: None,
             drag: None,
             canvas: Canvas::new(),
+            sidebar_width: sidebar::COLUMN,
+            appearance: Appearance::System,
             theme: Theme::StudioDark,
+            settings_open: false,
+            language: Language::System,
+            system_language,
+            last_language_check: std::time::Instant::now(),
+            text: Text::for_language(system_language),
             applied_theme: None,
             applied_title: None,
             renderer: Arc::new(Mutex::new(None)),
@@ -129,16 +178,18 @@ impl AlitaApp {
         }
     }
 
-    /// The palette the window is drawn with.
-    pub fn theme(&self) -> Theme {
-        self.theme
-    }
-
-    /// Draw the window in another palette.
+    /// Draw the window in another appearance.
     ///
     /// The change takes effect on the next frame.
-    pub fn set_theme(&mut self, theme: Theme) {
-        self.theme = theme;
+    pub fn set_appearance(&mut self, appearance: Appearance) {
+        self.appearance = appearance;
+    }
+
+    /// Draw the window in another language.
+    ///
+    /// The change takes effect on the next frame.
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
     }
 
     /// Give the app the renderer it should draw the scene with.
@@ -271,6 +322,10 @@ impl AlitaApp {
 
     /// The panels, drawn into the root Ui.
     pub fn panels(&mut self, ui: &mut egui::Ui) {
+        // The words are worked out here, so that every way of drawing the
+        // window says the same thing in the same language.
+        self.resolve_words();
+
         // The theme is written here, so every way of drawing the window
         // draws it in the same palette.
         self.apply_theme(ui.ctx());
@@ -288,6 +343,10 @@ impl AlitaApp {
             }
         }
 
+        // The settings are drawn first, so that the window behind them
+        // knows that they are open and does not answer a click.
+        self.settings(ui.ctx());
+
         self.top_panel(ui);
         self.bottom_panel(ui);
         self.right_panel(ui);
@@ -301,6 +360,7 @@ impl AlitaApp {
     /// the last frame, so the first frame is drawn at the default size and
     /// every frame after that at the size of the viewport.
     pub fn draw(&mut self, ctx: &Context) {
+        self.resolve_theme(ctx);
         self.render_scene();
         self.ui(ctx);
     }
@@ -310,8 +370,35 @@ impl AlitaApp {
     /// This is the path eframe uses: the root Ui is handed to the app, so the
     /// panels are laid out inside it.
     pub fn draw_in(&mut self, ui: &mut egui::Ui) {
+        self.resolve_theme(ui.ctx());
         self.render_scene();
         self.panels(ui);
+    }
+
+    /// Work out the words the window is said in, and keep them.
+    ///
+    /// It is worked out again every frame, so that a language that is
+    /// changed in the settings is spoken at once. The language of the
+    /// machine is asked for now and then, because the machine may change
+    /// its language while the window is open.
+    fn resolve_words(&mut self) {
+        if self.language == Language::System
+            && self.last_language_check.elapsed() >= SYSTEM_LANGUAGE_CHECK
+        {
+            self.last_language_check = std::time::Instant::now();
+            self.system_language = Language::system();
+        }
+        let language = self.language.resolve(self.system_language);
+        self.text = Text::for_language(language);
+    }
+
+    /// Work out the palette the appearance is, and keep it.
+    ///
+    /// It is worked out again every frame, because the appearance of the
+    /// machine can change while the window is open.
+    fn resolve_theme(&mut self, ctx: &Context) {
+        let system_dark = ctx.system_theme() != Some(egui::Theme::Light);
+        self.theme = self.appearance.theme(system_dark);
     }
 
     /// Write the theme into the egui context, if it has changed.

@@ -12,7 +12,7 @@ use super::theme::color;
 use super::AlitaApp;
 use alita_scene::NodeId;
 use alita_theme::Tokens;
-use egui::{Color32, Painter, Pos2, Rect, RichText, Sense, Stroke, Ui, vec2};
+use egui::{Pos2, Rect, RichText, Sense, Ui, vec2};
 
 /// How far a row is indented for each level of the tree, in points.
 const INDENT: f32 = 15.0;
@@ -32,7 +32,7 @@ impl AlitaApp {
         let tokens = self.theme.tokens();
         let roots = self.session.scene.roots().to_vec();
         if roots.is_empty() {
-            ui.label(RichText::new("The scene is empty.").weak());
+            ui.label(RichText::new(self.text.scene_empty).weak());
             return;
         }
         for root in roots {
@@ -85,7 +85,7 @@ impl AlitaApp {
             let (_, triangle) = ui.allocate_space(vec2(TRIANGLE, ROW));
             let response = ui.interact(triangle, triangle_id, Sense::click());
             if !children.is_empty() {
-                triangle_mark(ui.painter(), triangle, open, color(tokens.text_dim));
+                icons::triangle(ui.painter(), triangle, open, color(tokens.text_dim));
             }
             opened = response.clicked();
 
@@ -129,26 +129,4 @@ impl AlitaApp {
             }
         }
     }
-}
-
-/// The triangle in front of a row.
-///
-/// It points down when the row is open and to the side when it is closed.
-fn triangle_mark(painter: &Painter, rect: Rect, open: bool, ink: Color32) {
-    let size = rect.width() * 0.42;
-    let centre = rect.center();
-    let points = if open {
-        vec![
-            Pos2::new(centre.x - size * 0.5, centre.y - size * 0.35),
-            Pos2::new(centre.x + size * 0.5, centre.y - size * 0.35),
-            Pos2::new(centre.x, centre.y + size * 0.45),
-        ]
-    } else {
-        vec![
-            Pos2::new(centre.x - size * 0.35, centre.y - size * 0.5),
-            Pos2::new(centre.x - size * 0.35, centre.y + size * 0.5),
-            Pos2::new(centre.x + size * 0.45, centre.y),
-        ]
-    };
-    painter.add(egui::Shape::convex_polygon(points, ink, Stroke::NONE));
 }

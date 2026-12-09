@@ -37,6 +37,9 @@ base64 = { version = "0.23", default-features = false, features = ["std"] }
 # rfd for the file dialog of the window: the picker of a path is a wheel, and
 # not something to write again here.
 rfd = "0.18"
+# sys-locale for the language the machine speaks, which the window follows
+# when the reader asks it to follow the system.
+sys-locale = "0.3"
 earcut = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 glam = { version = "0.34", features = ["serde"] }

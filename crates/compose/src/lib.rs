@@ -230,14 +230,6 @@ impl ShadingMode {
         ShadingMode::ALL.into_iter().find(|mode| mode.name() == name)
     }
 
-    /// The name shown on the button that picks the mode.
-    pub fn label(self) -> &'static str {
-        match self {
-            ShadingMode::Wireframe => "Wireframe",
-            ShadingMode::Solid => "Solid",
-            ShadingMode::Material => "Material",
-        }
-    }
 }
 
 /// How the scene is to be drawn.

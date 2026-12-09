@@ -16,7 +16,7 @@ alita-ui = { workspace = true }
 serde_json = { workspace = true }
 alita-gpu = { workspace = true }
 alita-compose = { workspace = true }
-eframe = { workspace = true, features = ["wgpu", "accesskit", "wayland", "x11", "default_fonts"] }
+eframe = { workspace = true, features = ["wgpu", "accesskit", "wayland", "x11", "default_fonts", "system_fonts"] }
 egui = { workspace = true, features = ["default_fonts"] }
 egui-wgpu = { workspace = true }
 wgpu = { workspace = true }

@@ -49,27 +49,48 @@ That opens the window. Give it a model file and it opens that:
 
 ## The window
 
-    +----------------------------------------------------------------+
-    | (o) (o) (o) | (o)                                             |
-    +----------------------+----o-----+-----------------------------+
-    |                                       | v Scene                |
+    +-----------------------------------------------------------------+
+    | (o) (o) (o) | (o)                                            (#)|
+    +---------------------------------------+-------------------------+
+    |                                       | Scene                   |
     |                                       |   v [] Cube             |
     |             3D canvas                 |     [] Sphere           |
-    |                                       |   v [] Lamp              |
-    |                                       |                         |
-    |                                       | v Selection            |
-    |                                       |   Cube 1               |
-    |                                       |   Position  1 0 0      |
-    |                                       |   Rotation  0 0 0      |
-    +----------------------+---------------------------------------+
+    |                                       | Selection               |
+    |                                       |   Cube 1                |
+    |                                       |   Position  1 0 0       |
+    |                                       | View                    |
+    |                                       |   Camera  1 2 3         |
+    |                                       | Editing                 |
+    |                                       | Overlays                |
+    +---------------------------------------+-------------------------+
     | model.glb - 2 objects - 1 selected - undo 0 - Studio Dark       |
-    +--------------------------------------------------------------+
+    +-----------------------------------------------------------------+
+    |                                       | Scene                   |
+    |                                       |   v [] Cube             |
+    |             3D canvas                 |     [] Sphere           |
+    |                                       | Selection               |
+    |                                       |   Cube 1                |
+    |                                       |   Position  1 0 0       |
+    |                                       | View                    |
+    |                                       |   Camera  1 2 3         |
+    |                                       | Editing                 |
+    |                                       | Overlays                |
+    +---------------------------------------+-------------------------+
+    | model.glb - 2 objects - 1 selected - undo 0 - Studio Dark       |
+    +---------------------------------------+-------------------------+
 
 The four buttons at the top are pictures rather than words, and the pointer
 says what each of them does. A folder opens a model file, a disk saves it, a
 disk with a pencil saves it under another name, and the four corners put the
 camera where the whole model can be seen. A model file dropped on the window
 is opened the same way. Which file is open is in the title of the window.
+
+The button at the right of the toolbar opens the settings, and the settings
+hold two things: the appearance of the window and the language it is drawn
+in. The appearance can follow the appearance of the system the window runs
+on, or be light or dark whatever the system says. The language can follow
+the language of the system, or be English or Chinese whatever the system
+says.
 
 The three balls in the top right corner of the viewport say how the scene is
 to be shaded: the edges of the meshes, the surfaces in the colour of their
@@ -88,11 +109,13 @@ The pointer does five things:
   time.
 - F frames the selection.
 
-The panel on the right holds the scene, what is selected and the transform of
-what is selected. The parts of it fold away, so that only what is of
-interest is shown. The scene is a tree: a row that has children in it has a
-triangle in front of it, and the triangle opens and closes the rows under it.
-Clicking a row picks the object.
+The right of the window is a column of sections, and every one of them is
+shown: the scene, what is selected and the transform of what is selected,
+the view, what is being edited and the overlays. Each section is a small
+panel with a title bar, and the edge of the column can be pulled to make
+the sidebar wider or narrower. The scene is a tree: a row that has children
+in it has a triangle in front of it, and the triangle opens and closes the
+rows under it. Clicking a row picks the object.
 
 The line along the bottom says which file is open, how many objects there
 are, how many are selected, how deep the undo history is and which palette
@@ -204,8 +227,27 @@ The command line uses the same palettes:
 
     cargo run -p alita-cli -- render --output picture.png --theme midnight
 
+## Languages
+
+The window is drawn in English or in Chinese, and the language is chosen in
+the settings:
+
+    cargo run -p alita -- --lang chinese
+
+| | |
+|---|---|
+| System | The language of the machine the window runs on. |
+| English | English. |
+| 中文 | Chinese. |
+
+With the system chosen, the window is in Chinese when the machine says it
+speaks Chinese, and in English otherwise.
+
 ## What is not here yet
 
+- The words of the engine are in English only. The window speaks English and
+  Chinese, but the errors of a command and the messages of the model file
+  are said in English whatever the window is drawn in.
 - No transparency. A surface that is not fully opaque is drawn as if it
   were. A normal map is read, written and used to draw, but there is no way
   to change one from the app.

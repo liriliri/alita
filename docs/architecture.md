@@ -34,10 +34,10 @@ The crates are split into files by what they hold, and the name of a file says
 what is in it. The engine keeps the session, the registry and the history in
 one file, and the commands in one file for each group they belong to: the
 file, the objects, the mesh, the selection, the scene, the edit and the view.
-The window keeps the app in one file, and the panels, the tree, the
-inspector, the status bar, the viewport, the picture cache, the icons, the
-shading buttons, the toolbar, the title and the palette in files of their
-own. The
+The window keeps the app in one file, and the panels, the sidebar, the
+tree, the inspector, the status bar, the viewport, the picture cache, the
+icons, the shading buttons, the toolbar, the title, the settings, the
+language, the words, the ellipse and the palette in files of their own. The
 renderer keeps the renderer itself in one file, and the shaders, the
 pipelines, the offscreen target, the pictures of the materials, the frames
 and the readback in files of their own.
@@ -78,10 +78,29 @@ button the agent cannot press. Every action the window offers has an id and
 a command behind it, and the window draws the command's result rather than
 keeping a state of its own.
 
+## The sidebar is a column of sections
+
+The right of the window is a column of sections, and each section is a
+small panel with a title bar. Everything the app knows is in one of them:
+the scene, the selection, the view, what is being edited and the overlays.
+They are all shown, because a section that is folded away is a thing that
+has to be found again before it can be read.
+
+The sections are a column and not a tree, because the things they hold do
+not hang from one another: they are five things side by side. A tree of
+folding headers says that they hang from one another, and they do not.
+What is inside a section may well be a tree, as the tree of objects is, and
+that tree is a tree because the objects really are inside one another.
+
+The edge of the column can be pulled, so that the sidebar is as wide as the
+reader wants it. How wide it is is a thing about the window and not about
+the model, so it is kept in the window and not in the session, and it is
+not in the history either: there is nothing to undo about a width.
+
 ## The tree of objects
 
-The panel on the right holds a tree of the objects in the scene. A row that
-has children in it has a triangle in front of it, and the triangle opens and
+The Scene section holds a tree of the objects in the scene. A row that has
+children in it has a triangle in front of it, and the triangle opens and
 closes the rows under it. Clicking a row picks the object, which is the
 selection command the viewport uses as well.
 
@@ -107,6 +126,64 @@ lines is worth less than a dependency.
 
 Each icon is drawn on a grid of sixteen points across, so a shape is written
 as a handful of numbers rather than as a picture of a handful of numbers.
+
+## The settings of the window
+
+The button at the right of the toolbar opens the settings, and the settings
+hold two things: the appearance the window is drawn with and the language
+it is drawn in.
+
+The settings stand in the middle of the window with a backdrop over the
+rest of it, so that the window behind them cannot be used while they are
+open. They do not move: a window that moves is a window that is put
+somewhere, and these are put in the middle.
+
+The theme is a drop down and not a set of buttons, because there are three
+of them and only one of them is in use: a button would say three times
+what the drop down says once. The language is a drop down for the same
+reason.
+
+The appearance is a choice and not a palette. It can be the appearance of
+the machine the window runs on, or light or dark whatever the machine says,
+and what the choice turns into is worked out again every frame, because the
+appearance of the machine can change while the window is open.
+
+The appearance is not the model, so it is kept in the window and not in the
+session, and it is not in the history either: there is nothing to undo
+about the way the window looks.
+
+The settings stand above the window, and the palette says how they stand
+above it: a dialog has a surface of its own, brighter than the surfaces
+under it, a line around it that is brighter than the lines between things,
+and a shadow under it. The words in a dialog are of three kinds: the name
+of it, which is the biggest; the names of the settings, which are quiet;
+and the choices, which are not.
+
+## The window speaks two languages
+
+There are two languages and the choice of one of them: English, Chinese, or
+the language of the machine the window runs on. The last one is asked of the
+system itself, with `sys-locale`, because the window does not know it by
+itself. A machine that says it speaks Chinese gets Chinese, and every other
+machine gets English: English is the language the program is written in,
+and a machine that says nothing is taken to speak it.
+
+The words are in a table of their own, one table for each language, and the
+window draws the table of the language it is in. A sentence that has
+something in it says where the words go with `{0}` and `{1}` and so on, so
+that a language may put a word before the number it belongs to: the
+summary in the status bar says "1 selected" in English and "已选 1" in
+Chinese. The ids of the commands are not translated, because an id is the
+same in every language and a translated id would be an id nobody could
+call.
+
+The language is a thing about the window and not about the model, so it is
+kept in the window and not in the session, and there is nothing to undo
+about it.
+
+The words of the Chinese need glyphs that the default fonts of egui do not
+have, so the window asks eframe for the fonts of the system, which is how
+they are drawn.
 
 ## The title of the window
 

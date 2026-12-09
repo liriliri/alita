@@ -16,7 +16,7 @@
 
 use super::icons::{self, Icon};
 use super::AlitaApp;
-use egui::Ui;
+use egui::{Rect, Ui, pos2, vec2};
 
 /// The file extensions a model file has.
 const MODEL_EXTENSIONS: &[&str] = &["glb", "gltf"];
@@ -28,6 +28,7 @@ impl AlitaApp {
     /// left of the window.
     pub(super) fn top_panel(&mut self, ui: &mut Ui) {
         let tokens = self.theme.tokens();
+        let text = self.text;
         egui::containers::Panel::top("toolbar")
             .resizable(false)
             .exact_size(38.0)
@@ -39,7 +40,7 @@ impl AlitaApp {
                     ui.add_space(6.0);
 
                     let open = icons::button(ui, Icon::Open, true, &tokens)
-                        .on_hover_text("Open a model file  \u{b7}  file.open");
+                        .on_hover_text(text.open_model);
                     if open.clicked() {
                         self.open_dialog();
                     }
@@ -48,13 +49,13 @@ impl AlitaApp {
                     // button says so instead.
                     let has_file = self.session.document.is_some();
                     let save = icons::button(ui, Icon::Save, has_file, &tokens)
-                        .on_hover_text("Save the model  \u{b7}  file.save");
+                        .on_hover_text(text.save_model);
                     if save.clicked() {
                         self.save_model();
                     }
 
                     let save_as = icons::button(ui, Icon::SaveAs, true, &tokens)
-                        .on_hover_text("Save the model under another name  \u{b7}  file.save");
+                        .on_hover_text(text.save_model_as);
                     if save_as.clicked() {
                         self.save_as_dialog();
                     }
@@ -64,19 +65,33 @@ impl AlitaApp {
                     ui.add_space(6.0);
 
                     let frame = icons::button(ui, Icon::Frame, true, &tokens)
-                        .on_hover_text("Put the whole model in the view  \u{b7}  viewport.frame");
+                        .on_hover_text(text.frame_model);
                     if frame.clicked() {
                         self.run("viewport.frame");
                     }
                 });
+
+                // The settings button stands at the right of the toolbar.
+                let rect = ui.max_rect();
+                let button = Rect::from_center_size(
+                    pos2(rect.right() - 13.0, rect.center().y),
+                    vec2(26.0, 26.0),
+                );
+                let id = ui.make_persistent_id("toolbar_settings");
+                let settings = icons::button_at(ui, button, id, Icon::Gear, true, &tokens)
+                    .on_hover_text(text.settings);
+                if settings.clicked() {
+                    self.settings_open = true;
+                }
             });
     }
 
     /// Ask for a model file, and open it.
     fn open_dialog(&mut self) {
+        let text = self.text;
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Open model")
-            .add_filter("Model", MODEL_EXTENSIONS)
+            .set_title(text.dialog_open)
+            .add_filter(text.filter_model, MODEL_EXTENSIONS)
             .pick_file()
         else {
             // The dialog was closed, which is not an error.
@@ -107,9 +122,10 @@ impl AlitaApp {
 
     /// Ask where to save the model, and save it there.
     fn save_as_dialog(&mut self) {
+        let text = self.text;
         let Some(path) = rfd::FileDialog::new()
-            .set_title("Save model")
-            .add_filter("Model", MODEL_EXTENSIONS)
+            .set_title(text.dialog_save)
+            .add_filter(text.filter_model, MODEL_EXTENSIONS)
             .set_file_name("model.glb")
             .save_file()
         else {

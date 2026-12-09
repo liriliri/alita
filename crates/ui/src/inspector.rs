@@ -1,17 +1,19 @@
 //! What is selected, and what the app knows about the view.
 //!
 //! Nothing in here changes the model: it is a report of what the session
-//! holds, laid out in the panel on the right.
+//! holds, laid out in the sidebar on the right.
 
+use super::text::{Text, fill};
 use super::AlitaApp;
 use alita_scene::EditMode;
-use egui::{RichText, Ui, WidgetText};
+use egui::{Align, Layout, RichText, Ui, WidgetText};
 
 impl AlitaApp {
     /// What is selected, and where it is.
     pub(super) fn selection_details(&mut self, ui: &mut Ui) {
+        let text = self.text;
         let Some(id) = self.session.selection.first().copied() else {
-            ui.label(RichText::new("Nothing is selected.").weak());
+            ui.label(RichText::new(text.nothing_selected).weak());
             return;
         };
         let Some((name, transform, material)) = self
@@ -27,134 +29,141 @@ impl AlitaApp {
         ui.label(RichText::new(name.as_str()).strong());
         ui.add_space(4.0);
 
-        egui::Grid::new("selection_transform")
-            .spacing([8.0, 3.0])
-            .num_columns(2)
-            .show(ui, |ui| {
-                field(
-                    ui,
-                    "Position",
-                    format!(
-                        "{:.2}, {:.2}, {:.2}",
-                        transform.translation.x, transform.translation.y, transform.translation.z
-                    ),
-                );
-                field(
-                    ui,
-                    "Rotation",
-                    format!(
-                        "{:.0}\u{b0}, {:.0}\u{b0}, {:.0}\u{b0}",
-                        degrees(rx),
-                        degrees(ry),
-                        degrees(rz)
-                    ),
-                );
-                field(
-                    ui,
-                    "Scale",
-                    format!(
-                        "{:.2}, {:.2}, {:.2}",
-                        transform.scale.x, transform.scale.y, transform.scale.z
-                    ),
-                );
-                field(
-                    ui,
-                    "Colour",
-                    format!(
-                        "{:.2}, {:.2}, {:.2}",
-                        material.base_color[0], material.base_color[1], material.base_color[2]
-                    ),
-                );
-                field(ui, "Picture", picture_of(&material.base_color_texture));
-                field(
-                    ui,
-                    "Roughness picture",
-                    picture_of(&material.metallic_roughness_texture),
-                );
-                field(ui, "Normal picture", picture_of(&material.normal_texture));
-            });
+        rows(ui, |ui| {
+            field(
+                ui,
+                text.position,
+                format!(
+                    "{:.2}, {:.2}, {:.2}",
+                    transform.translation.x, transform.translation.y, transform.translation.z
+                ),
+            );
+            field(
+                ui,
+                text.rotation,
+                format!(
+                    "{:.0}\u{b0}, {:.0}\u{b0}, {:.0}\u{b0}",
+                    degrees(rx),
+                    degrees(ry),
+                    degrees(rz)
+                ),
+            );
+            field(
+                ui,
+                text.scale,
+                format!(
+                    "{:.2}, {:.2}, {:.2}",
+                    transform.scale.x, transform.scale.y, transform.scale.z
+                ),
+            );
+            field(
+                ui,
+                text.colour,
+                format!(
+                    "{:.2}, {:.2}, {:.2}",
+                    material.base_color[0], material.base_color[1], material.base_color[2]
+                ),
+            );
+            field(ui, text.picture, picture_of(&material.base_color_texture, text));
+            field(
+                ui,
+                text.roughness_picture,
+                picture_of(&material.metallic_roughness_texture, text),
+            );
+            field(ui, text.normal_picture, picture_of(&material.normal_texture, text));
+        });
     }
 
     /// Where the camera is, and how the scene is drawn.
     pub(super) fn view_details(&mut self, ui: &mut Ui) {
-        egui::Grid::new("view_info")
-            .spacing([8.0, 3.0])
-            .num_columns(2)
-            .show(ui, |ui| {
-                let camera = self.session.camera;
-                field(
-                    ui,
-                    "Camera",
-                    format!(
-                        "{:.1}, {:.1}, {:.1}",
-                        camera.position.x, camera.position.y, camera.position.z
-                    ),
-                );
-                field(ui, "Viewport", format!("{} x {}", self.viewport[0], self.viewport[1]));
-                field(
-                    ui,
-                    "Renderer",
-                    if self.has_renderer() { "ready" } else { "starting" },
-                );
-                field(ui, "Shading", self.session.shading.label());
-            });
+        let text = self.text;
+        rows(ui, |ui| {
+            let camera = self.session.camera;
+            field(
+                ui,
+                text.camera,
+                format!(
+                    "{:.1}, {:.1}, {:.1}",
+                    camera.position.x, camera.position.y, camera.position.z
+                ),
+            );
+            field(
+                ui,
+                text.viewport,
+                format!("{} x {}", self.viewport[0], self.viewport[1]),
+            );
+            field(
+                ui,
+                text.renderer,
+                if self.has_renderer() { text.ready } else { text.starting },
+            );
+            field(ui, text.shading, text.shading(self.session.shading));
+        });
     }
 
     /// What is being edited.
     pub(super) fn edit_details(&mut self, ui: &mut Ui) {
-        egui::Grid::new("edit_info")
-            .spacing([8.0, 3.0])
-            .num_columns(2)
-            .show(ui, |ui| {
+        let text = self.text;
+        rows(ui, |ui| {
+            field(
+                ui,
+                text.mode,
+                match self.session.mode {
+                    EditMode::Object => text.mode_object,
+                    EditMode::Edit => text.mode_edit,
+                },
+            );
+
+            if let Some(edit) = &self.session.edit {
+                let name = self
+                    .session
+                    .scene
+                    .node(edit.node)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| text.gone.to_string());
+                field(ui, text.object, name);
                 field(
                     ui,
-                    "Mode",
-                    match self.session.mode {
-                        EditMode::Object => "object",
-                        EditMode::Edit => "edit",
-                    },
+                    text.selected,
+                    fill(
+                        text.selected_counts,
+                        &[
+                            &edit.selection.vertices.len().to_string(),
+                            &edit.selection.edges.len().to_string(),
+                            &edit.selection.faces.len().to_string(),
+                        ],
+                    ),
                 );
-
-                if let Some(edit) = &self.session.edit {
-                    let name = self
-                        .session
-                        .scene
-                        .node(edit.node)
-                        .map(|n| n.name.clone())
-                        .unwrap_or_else(|| "gone".to_string());
-                    field(ui, "Object", name);
-                    field(
-                        ui,
-                        "Selected",
-                        format!(
-                            "{} vertices, {} edges, {} faces",
-                            edit.selection.vertices.len(),
-                            edit.selection.edges.len(),
-                            edit.selection.faces.len()
-                        ),
-                    );
-                }
-            });
+            }
+        });
     }
 
     /// Which overlays the canvas draws.
     pub(super) fn overlay_details(&mut self, ui: &mut Ui) {
-        let overlays = self.session.overlays;
-        egui::Grid::new("overlay_flags")
-            .spacing([8.0, 3.0])
-            .num_columns(2)
-            .show(ui, |ui| {
-                for (name, on) in [
-                    ("grid", overlays.grid),
-                    ("axes", overlays.axes),
-                    ("cursor", overlays.cursor),
-                    ("selection", overlays.selection),
-                    ("edit", overlays.edit),
-                ] {
-                    field(ui, name, if on { "on" } else { "off" });
-                }
-            });
+        let text = self.text;
+        rows(ui, |ui| {
+            let overlays = self.session.overlays;
+            for (name, on) in [
+                (text.overlay_grid, overlays.grid),
+                (text.overlay_axes, overlays.axes),
+                (text.overlay_cursor, overlays.cursor),
+                (text.overlay_selection, overlays.selection),
+                (text.overlay_edit, overlays.edit),
+            ] {
+                field(ui, name, if on { text.on } else { text.off });
+            }
+        });
     }
+}
+
+/// The rows of a card: the name of a thing and what it says.
+///
+/// The rows stand close together, the way the lines of a report do.
+fn rows(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        add(ui);
+    });
 }
 
 /// An angle in degrees.
@@ -167,19 +176,33 @@ fn degrees(radians: f32) -> f32 {
 }
 
 /// A row of the inspector: the name of a thing and what it says.
+///
+/// The name stands at the left of the row and the value at the right of
+/// it, so that the values of a card stand in one column and the eye can
+/// go down it.
 fn field(ui: &mut Ui, name: &str, value: impl Into<WidgetText>) {
-    ui.label(RichText::new(name).weak());
-    ui.label(value);
-    ui.end_row();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(name).weak());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(value);
+        });
+    });
 }
 
 /// How a picture of a material is described in the window.
-fn picture_of(picture: &Option<std::sync::Arc<alita_scene::MaterialTexture>>) -> String {
+fn picture_of(picture: &Option<std::sync::Arc<alita_scene::MaterialTexture>>, text: &Text) -> String {
     match picture {
         Some(picture) => match &picture.decoded {
-            Some(image) => format!("{} ({} x {})", picture.name, image.width, image.height),
-            None => format!("{} (not decoded)", picture.name),
+            Some(image) => fill(
+                text.picture_size,
+                &[
+                    &picture.name,
+                    &image.width.to_string(),
+                    &image.height.to_string(),
+                ],
+            ),
+            None => fill(text.picture_not_decoded, &[&picture.name]),
         },
-        None => "none".to_string(),
+        None => text.picture_none.to_string(),
     }
 }

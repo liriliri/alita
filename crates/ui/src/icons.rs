@@ -12,8 +12,9 @@
 //! in the same place in its button, whatever shape the artwork has.
 
 use alita_theme::Tokens;
-use egui::{Color32, Painter, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 
+use super::ellipse;
 use super::theme::color;
 
 /// How big an icon button is, in points.
@@ -40,6 +41,10 @@ pub enum Icon {
     Mesh,
     /// A folder: an object that holds other objects.
     Group,
+    /// A gear: the settings of the window.
+    Gear,
+    /// A cross: closing something.
+    Close,
 }
 
 impl Icon {
@@ -54,6 +59,7 @@ impl Icon {
             Icon::SaveAs => Rect::from_min_max(pos2(0.5, 0.5), pos2(14.8, 11.8)),
             Icon::Frame => Rect::from_min_max(pos2(1.5, 1.5), pos2(14.5, 14.5)),
             Icon::Mesh => Rect::from_min_max(pos2(2.5, 2.0), pos2(13.5, 14.0)),
+            Icon::Gear | Icon::Close => Rect::from_min_max(pos2(1.5, 1.5), pos2(14.5, 14.5)),
         }
     }
 }
@@ -72,7 +78,32 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, ink: Color32) {
         Icon::SaveAs => save_as(painter, &grid, stroke, ink),
         Icon::Frame => frame(painter, &grid, stroke),
         Icon::Mesh => mesh(painter, &grid, stroke),
+        Icon::Gear => gear(painter, &grid, stroke, ink),
+        Icon::Close => close(painter, &grid, stroke),
     }
+}
+
+/// A triangle that points to the side, or down.
+///
+/// It stands for a thing that can be opened and closed, and it says
+/// whether the thing is open now.
+pub fn triangle(painter: &Painter, rect: Rect, open: bool, ink: Color32) {
+    let size = rect.width() * 0.42;
+    let centre = rect.center();
+    let points = if open {
+        vec![
+            Pos2::new(centre.x - size * 0.5, centre.y - size * 0.35),
+            Pos2::new(centre.x + size * 0.5, centre.y - size * 0.35),
+            Pos2::new(centre.x, centre.y + size * 0.45),
+        ]
+    } else {
+        vec![
+            Pos2::new(centre.x - size * 0.35, centre.y - size * 0.5),
+            Pos2::new(centre.x - size * 0.35, centre.y + size * 0.5),
+            Pos2::new(centre.x + size * 0.45, centre.y),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(points, ink, Stroke::NONE));
 }
 
 /// Draw a button with an icon in it, and say whether it was clicked.
@@ -83,8 +114,38 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, ink: Color32) {
 pub fn button(ui: &mut Ui, icon: Icon, enabled: bool, tokens: &Tokens) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(vec2(BUTTON, BUTTON), sense);
-    let painter = ui.painter();
+    paint_button(ui.painter(), rect, &response, icon, enabled, tokens);
+    response
+}
 
+/// Draw a button with an icon in it, at a place of its own.
+///
+/// The button stands somewhere else than in the flow of the widgets, so
+/// the place it stands at is given. The id is what tells the button from
+/// one frame to the next.
+pub fn button_at(
+    ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
+    icon: Icon,
+    enabled: bool,
+    tokens: &Tokens,
+) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let response = ui.interact(rect, id, sense);
+    paint_button(ui.painter(), rect, &response, icon, enabled, tokens);
+    response
+}
+
+/// The picture of a button: the box it stands in, and the icon in it.
+fn paint_button(
+    painter: &Painter,
+    rect: Rect,
+    response: &egui::Response,
+    icon: Icon,
+    enabled: bool,
+    tokens: &Tokens,
+) {
     if enabled {
         if response.is_pointer_button_down_on() {
             painter.rect_filled(rect, tokens.radius as f32, color(tokens.pressed));
@@ -100,8 +161,6 @@ pub fn button(ui: &mut Ui, icon: Icon, enabled: bool, tokens: &Tokens) -> egui::
     };
     let glyph = Rect::from_center_size(rect.center(), vec2(GLYPH, GLYPH));
     paint(painter, glyph, icon, ink);
-
-    response
 }
 
 /// A folder, with its tab at the top left.
@@ -196,6 +255,36 @@ fn mesh(painter: &Painter, grid: &Grid, stroke: Stroke) {
     // The three edges that meet at the front corner of the cube.
     grid.line(painter, (2.5, 8.0), (13.5, 8.0), stroke);
     grid.line(painter, (8.0, 8.0), (8.0, 14.0), stroke);
+}
+
+/// A gear: the settings of the window.
+fn gear(painter: &Painter, grid: &Grid, stroke: Stroke, ink: Color32) {
+    // The ring of the gear.
+    grid.shape(painter, &circle(8.0, 4.2, 12), stroke);
+    // The teeth of the gear.
+    for tooth in 0..6 {
+        let angle = tooth as f32 * std::f32::consts::TAU / 6.0;
+        let (sin, cos) = angle.sin_cos();
+        grid.line(
+            painter,
+            (8.0 + cos * 4.2, 8.0 + sin * 4.2),
+            (8.0 + cos * 6.4, 8.0 + sin * 6.4),
+            stroke,
+        );
+    }
+    // The hole in the middle of the gear.
+    grid.filled(painter, &circle(8.0, 1.7, 8), ink);
+}
+
+/// A cross: closing something.
+fn close(painter: &Painter, grid: &Grid, stroke: Stroke) {
+    grid.line(painter, (3.5, 3.5), (12.5, 12.5), stroke);
+    grid.line(painter, (12.5, 3.5), (3.5, 12.5), stroke);
+}
+
+/// The points of a circle on the grid.
+fn circle(centre: f32, radius: f32, steps: usize) -> Vec<(f32, f32)> {
+    ellipse::points((centre, centre), radius, radius, steps)
 }
 
 /// The grid an icon is drawn on.

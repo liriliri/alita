@@ -9,8 +9,8 @@
 //! same actions are available from the command line.
 
 use alita_gpu::Renderer;
-use alita_theme::Theme;
-use alita_ui::AlitaApp;
+use alita_theme::Appearance;
+use alita_ui::{AlitaApp, Language};
 use eframe::egui;
 
 /// The app: the UI and the session it works on.
@@ -47,44 +47,65 @@ impl eframe::App for App {
     }
 }
 
-/// The theme to start with, read from the command line.
+/// The appearance to start with, read from the command line.
 ///
-/// The window is drawn in the dark theme unless "--theme" says otherwise, as
-/// in "--theme studio-light" or "--theme=studio-light". A name that is not a
-/// theme is reported and the dark theme is used.
+/// The window follows the appearance of the system unless "--theme" says
+/// otherwise, as in "--theme light" or "--theme=light". A name that is not
+/// an appearance is reported and the appearance of the system is used.
+/// The language is read the same way, with "--lang", so that the window
+/// can be opened in Chinese from a script.
 /// What the command line asks for.
 struct Options {
-    /// The palette the window is drawn with.
-    theme: Theme,
+    /// The appearance the window is drawn with.
+    appearance: Appearance,
+    /// The language the window is drawn in.
+    language: Language,
     /// The model file to open.
     model: Option<String>,
 }
 
+/// The appearance a name stands for.
+///
+/// The names of the palettes are read as well, so that a command written
+/// for the old names still works: the dark palette is the dark appearance
+/// and the light one is the light appearance.
+fn appearance_from_name(name: &str) -> Option<Appearance> {
+    match name.to_ascii_lowercase().as_str() {
+        "studio-dark" => Some(Appearance::Dark),
+        "studio-light" => Some(Appearance::Light),
+        _ => Appearance::from_name(name),
+    }
+}
+
 /// Read the options from the command line.
 ///
-/// The theme is read as before, and anything that is not an option is taken
-/// to be the model file to open.
+/// The appearance and the language are read, and anything that is not an
+/// option is taken to be the model file to open.
 fn options_from_args() -> Options {
     let mut options = Options {
-        theme: Theme::StudioDark,
+        appearance: Appearance::System,
+        language: Language::System,
         model: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        let name = if let Some(name) = arg.strip_prefix("--theme=") {
-            Some(name.to_string())
-        } else if arg == "--theme" {
-            args.next()
-        } else {
-            None
-        };
-        if let Some(name) = name {
-            match Theme::from_name(&name) {
-                Some(found) => options.theme = found,
-                None => eprintln!(
-                    "unknown theme '{name}', using {}",
-                    options.theme.label()
-                ),
+        if let Some(name) = arg.strip_prefix("--theme=") {
+            set_appearance(&mut options, name);
+            continue;
+        }
+        if arg == "--theme" {
+            if let Some(name) = args.next() {
+                set_appearance(&mut options, &name);
+            }
+            continue;
+        }
+        if let Some(name) = arg.strip_prefix("--lang=") {
+            set_language(&mut options, name);
+            continue;
+        }
+        if arg == "--lang" {
+            if let Some(name) = args.next() {
+                set_language(&mut options, &name);
             }
             continue;
         }
@@ -94,6 +115,28 @@ fn options_from_args() -> Options {
         options.model = Some(arg);
     }
     options
+}
+
+/// Set the appearance from a name, and say so when the name is unknown.
+fn set_appearance(options: &mut Options, name: &str) {
+    match appearance_from_name(name) {
+        Some(found) => options.appearance = found,
+        None => eprintln!(
+            "unknown appearance '{name}', using {}",
+            options.appearance.name()
+        ),
+    }
+}
+
+/// Set the language from a name, and say so when the name is unknown.
+fn set_language(options: &mut Options, name: &str) {
+    match Language::from_name(name) {
+        Some(found) => options.language = found,
+        None => eprintln!(
+            "unknown language '{name}', using {}",
+            options.language.name()
+        ),
+    }
 }
 
 /// The window options.
@@ -121,7 +164,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             let mut app = App::new();
-            app.ui.set_theme(settings.theme);
+            app.ui.set_appearance(settings.appearance);
+            app.ui.set_language(settings.language);
 
             // The model file the command line names is opened, so the window
             // shows the model the agent is working on.

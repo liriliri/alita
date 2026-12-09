@@ -55,18 +55,6 @@ impl Rgb {
         0.2126 * channel(self.r) + 0.7152 * channel(self.g) + 0.0722 * channel(self.b)
     }
 
-    /// A colour between this one and another, by t.
-    pub fn mix(self, other: Rgb, t: f32) -> Rgb {
-        let t = t.clamp(0.0, 1.0);
-        let blend = |a: u8, b: u8| {
-            (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
-        };
-        Rgb {
-            r: blend(self.r, other.r),
-            g: blend(self.g, other.g),
-            b: blend(self.b, other.b),
-        }
-    }
 }
 
 /// The palettes the app can be drawn with.
@@ -83,15 +71,6 @@ pub enum Theme {
 impl Theme {
     /// Every theme, in the order the menu shows them.
     pub const ALL: [Theme; 3] = [Theme::StudioDark, Theme::StudioLight, Theme::Midnight];
-
-    /// The name the menu shows.
-    pub fn label(self) -> &'static str {
-        match self {
-            Theme::StudioDark => "Studio Dark",
-            Theme::StudioLight => "Studio Light",
-            Theme::Midnight => "Midnight",
-        }
-    }
 
     /// The name the command line uses.
     pub fn name(self) -> &'static str {
@@ -133,6 +112,16 @@ pub struct Tokens {
     pub surface: Rgb,
     /// The colour of a raised surface: a menu, a popup.
     pub surface_raised: Rgb,
+    /// The colour of a surface that floats over the window: a dialog.
+    ///
+    /// It is a little brighter than the surfaces under it, so that a
+    /// dialog stands above the window it stands in.
+    pub surface_dialog: Rgb,
+    /// The colour of the line around a dialog.
+    ///
+    /// It is brighter than the line between things, because the edge of a
+    /// dialog is what says where the dialog ends.
+    pub border_dialog: Rgb,
     /// The colour of the field a widget sits in: a text edit, a slider.
     pub field: Rgb,
     /// The colour a widget takes when the pointer is over it.
@@ -183,6 +172,60 @@ pub struct Tokens {
     pub radius_large: u8,
 }
 
+/// The appearance the window is drawn with.
+///
+/// This is the choice the reader makes in the settings, and it is not a
+/// palette: the appearance of the machine the window runs on is one of
+/// the choices, and what that turns into depends on the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appearance {
+    /// The appearance of the machine the window runs on.
+    System,
+    /// Light, whatever the machine says.
+    Light,
+    /// Dark, whatever the machine says.
+    Dark,
+}
+
+impl Appearance {
+    /// Every appearance, in the order the settings show them.
+    pub const ALL: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
+
+    /// The name the command line uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Appearance::System => "system",
+            Appearance::Light => "light",
+            Appearance::Dark => "dark",
+        }
+    }
+
+    /// The appearance with this name, if there is one.
+    pub fn from_name(name: &str) -> Option<Appearance> {
+        Appearance::ALL
+            .into_iter()
+            .find(|appearance| appearance.name().eq_ignore_ascii_case(name))
+    }
+
+    /// The palette this appearance is, on a machine that is dark or light.
+    ///
+    /// A machine that says nothing is taken to be a dark one, because the
+    /// window was dark before anybody asked about it.
+    pub fn theme(self, system_dark: bool) -> Theme {
+        match self {
+            Appearance::System => {
+                if system_dark {
+                    Theme::StudioDark
+                } else {
+                    Theme::StudioLight
+                }
+            }
+            Appearance::Light => Theme::StudioLight,
+            Appearance::Dark => Theme::StudioDark,
+        }
+    }
+}
+
 /// Above this brightness the accent is light enough that dark text reads
 /// better on it than light text does.
 const ACCENT_TEXT_THRESHOLD: f32 = 0.25;
@@ -207,6 +250,8 @@ impl Tokens {
             background: Rgb::hex(0x111112),
             surface: Rgb::hex(0x1a1a1c),
             surface_raised: Rgb::hex(0x242428),
+            surface_dialog: Rgb::hex(0x2a2a30),
+            border_dialog: Rgb::hex(0x3d3d47),
             field: Rgb::hex(0x232326),
             hover: Rgb::hex(0x2c2c30),
             pressed: Rgb::hex(0x38383e),
@@ -237,6 +282,8 @@ impl Tokens {
             background: Rgb::hex(0xf0f0f3),
             surface: Rgb::hex(0xfcfcfd),
             surface_raised: Rgb::hex(0xffffff),
+            surface_dialog: Rgb::hex(0xffffff),
+            border_dialog: Rgb::hex(0xd0d0d9),
             field: Rgb::hex(0xf2f2f5),
             hover: Rgb::hex(0xe8e8ed),
             pressed: Rgb::hex(0xdcdce2),
@@ -267,6 +314,8 @@ impl Tokens {
             background: Rgb::hex(0x080a0e),
             surface: Rgb::hex(0x0e1117),
             surface_raised: Rgb::hex(0x151920),
+            surface_dialog: Rgb::hex(0x191e27),
+            border_dialog: Rgb::hex(0x2b3441),
             field: Rgb::hex(0x090c11),
             hover: Rgb::hex(0x1b212b),
             pressed: Rgb::hex(0x242c38),

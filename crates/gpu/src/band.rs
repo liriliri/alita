@@ -18,6 +18,30 @@ use bytemuck::{Pod, Zeroable};
 /// width to speak of.
 const SHORTEST: f32 = 1e-4;
 
+/// How many corners a band of a line has.
+///
+/// The band is drawn as two triangles: the two ends of the line, each of
+/// them on either side of it.
+pub(crate) const BAND_CORNERS: u32 = 6;
+
+/// The attributes of a band, in the order the shader reads them.
+///
+/// The order is the order of the fields of [Band]: the test holds the two
+/// to each other, so that a field moved in the band does not quietly
+/// change what the shader reads.
+pub(crate) fn band_attributes() -> [wgpu::VertexAttribute; 8] {
+    wgpu::vertex_attr_array![
+        0 => Float32x4,
+        1 => Float32x4,
+        2 => Float32x4,
+        3 => Float32x4,
+        4 => Float32x2,
+        5 => Float32x2,
+        6 => Float32x4,
+        7 => Float32,
+    ]
+}
+
 /// The band of a line: the four corners of it, and the line it was made
 /// from.
 ///

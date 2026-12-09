@@ -28,6 +28,22 @@ planned.
 metadata. A rule that is only written down rots; a rule that is checked does
 not.
 
+## One thing to a file
+
+The crates are split into files by what they hold, and the name of a file says
+what is in it. The engine keeps the session, the registry and the history in
+one file, and the commands in one file for each group they belong to: the
+file, the objects, the mesh, the selection, the edit and the view. The window
+keeps the app in one file, and the panels, the viewport, the picture cache,
+the shading buttons, the toolbar and the palette in files of their own. The
+renderer keeps the renderer itself in one file, and the shaders, the
+pipelines, the offscreen target, the pictures of the materials, the frames
+and the readback in files of their own.
+
+The measure is not the number of lines. A file that does one thing can be
+long, and a file that does two things is wrong however short it is. The
+question to ask of a file is whether one sentence says what it is for.
+
 ## Why the engine knows nothing about the window
 
 The engine holds the scene, the selection and the history. It has no idea

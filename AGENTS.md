@@ -42,6 +42,18 @@ crates/engine must not depend on crates/ui, and crates/compose, crates/gpu
 and crates/canvas must not depend on either. The engine holds the scene, the
 selection and the history, and nothing else.
 
+## One thing to a file
+
+A file holds one thing, and a thing that can be said in one sentence belongs
+in a file of its own. Length is not the measure: a long file that does one
+thing is fine, and a short file that does two is not.
+
+A crate that has outgrown one file is split by what it holds, not by how many
+lines it has. The commands of the engine go into one file for each group
+they belong to, the window has a file for the panels and a file for the
+viewport, and the renderer has a file for the shaders and a file for the
+pipelines. The name of a file says what is in it.
+
 ## The canvas grows by adding a layer
 
 The canvas is the 3D view and the layers drawn over it: the grid, the axes,

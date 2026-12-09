@@ -153,7 +153,10 @@ where the work is kept.
 
 The window watches the file it is showing and reads it again when it
 changes, which is what lets the agent and the window look at the same model
-without the window being the one that changes it.
+without the window being the one that changes it. The reading is the reload
+command, and it keeps the history: what was on the screen is remembered, so
+that the change can be undone like any other. Opening a file is different:
+it is a new document, and the history starts again.
 
 Two things are worth knowing about:
 
@@ -164,6 +167,12 @@ Two things are worth knowing about:
 - Shared meshes are not shared. A glTF file may have two nodes pointing at one
   mesh. Alita gives each node its own copy, so editing one of them does not
   change the other.
+- A mesh that is made of several pieces keeps all of them. The format calls
+  the pieces "primitives": each has its own material, and each is read and
+  written on its own. The materials of the pieces are the slots of the node,
+  and the faces of the mesh say which slot they are drawn with. A file that
+  is opened and saved again comes back with the same pieces and the same
+  materials.
 
 A file that cannot be read without an extension, such as one whose meshes
 are compressed with Draco, is refused with the reason given. Half a model is
@@ -243,6 +252,25 @@ through holds some of what is on either side of it, and the edge is soft.
 This is what the viewport of Blender does, and it costs one extra texture
 and no time at all.
 
+## Why the model is not built every frame
+
+Turning the camera changes the picture but not the model, so the model is
+built only when it has changed. The scene says when it has changed: it
+counts the changes, and the number is the version of the model.
+
+The window keeps the plan of the last frame, and builds it again only when
+the model, the selection, the shading or the theme have changed. The
+camera is in the plan, so it is brought up to date every frame, but the
+geometry of the model is not touched.
+
+The plan says which version of the model it holds, and the renderer keeps
+the buffers it has filled for that version. Turning the camera therefore
+costs a picture and nothing else: the model is not sent to the card again.
+
+Blender does the same thing with its depsgraph: a change is flagged with
+DEG_id_tag_update, and only what was flagged is evaluated again. The
+counting here is the small version of that.
+
 ## The camera and the depth range
 
 The projection matrix uses the DirectX depth range of 0 to 1, which is what
@@ -254,8 +282,10 @@ view. Dragging in the viewport turns it around the target.
 
 The angles follow one convention everywhere: the camera sits at x = r
 cos(yaw) cos(pitch), y = r sin(pitch) and z = r sin(yaw) cos(pitch), so the
-yaw is the angle atan2(z, x). The engine's orbit command and the pointer drag
-both use it, and a test holds them to each other.
+yaw is the angle atan2(z, x). The pointer drag is the orbit command, so the
+command line turns the view the way the pointer does, and a test holds the
+two to each other. The distance of the camera is how far it stands from the
+point it looks at, and not how far it stands from the world.
 
 A drag reads the camera's angles when the drag starts and adds the pointer's
 travel to them. It does not read them back every frame: the camera's own
@@ -378,11 +408,17 @@ window is the only thing that knows where the pointer is.
 ## The history
 
 Every change pushes a snapshot of the scene and the selection onto the undo
-stack. A snapshot is cheap because the mesh data is behind an Arc.
+stack. A snapshot is cheap because the mesh data is behind an Arc: a step of
+the history holds the meshes it already has, and a mesh is only copied when
+it is changed.
 
 This is the "immutable snapshots" idea from PhotoCraft, and it is simpler
 than storing an inverse operation for each change. The trade is memory: a
-long session with a large model holds a copy of the scene per step.
+long session with a large model holds the model of every step.
+
+The selection is part of the snapshot, so a change to it is a step of the
+history as well: picking an object and picking an element of a mesh are
+both remembered, and both can be undone.
 
 ## Why the theme is its own crate
 

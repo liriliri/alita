@@ -23,9 +23,9 @@
 //! trip through the CPU.
 
 use alita_canvas::{Canvas, CanvasState};
-use alita_compose::{Camera, CanvasPlan, RenderPlan, Shading, compose};
+use alita_compose::{Camera, CanvasPlan, RenderPlan, Shading, ShadingMode, compose};
 use alita_engine::{Registry, Session, dispatch};
-use alita_geom::{Vec3, spherical_angles, spherical_position};
+use alita_geom::{Vec3, spherical_angles};
 use alita_gpu::Renderer;
 use alita_scene::{EditMode, NodeId};
 use alita_theme::Theme;
@@ -73,7 +73,11 @@ pub struct AlitaApp {
     /// The rect the viewport panel occupied, from the last frame.
     viewport_rect: egui::Rect,
     /// The plan of the last frame.
-    plan: RenderPlan,
+    ///
+    /// It is kept while the model, the selection, the shading and the theme
+    /// are the same, so that turning the camera does not build the model
+    /// all over again.
+    plan_cache: PlanCache,
     /// The canvas plan of the last frame.
     canvas_plan: CanvasPlan,
     /// When the document on disk was last changed, as it was when it was
@@ -102,6 +106,79 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         if let Some(renderer) = guard.as_mut() {
             renderer.blit(pass);
         }
+    }
+}
+
+/// What the picture of the last frame was built from.
+///
+/// The picture is built again when one of these changes, and not when the
+/// camera moves: the camera is in the picture, but the model is not.
+#[derive(Clone, PartialEq)]
+struct PlanKey {
+    revision: u64,
+    selection: Vec<NodeId>,
+    shading: ShadingMode,
+    theme: Theme,
+    viewport: [u32; 2],
+}
+
+/// The picture of the last frame, and what it was built from.
+///
+/// The picture is kept while the model, the selection, the shading and the
+/// theme are the same, so that turning the camera does not build the model
+/// all over again.
+struct PlanCache {
+    key: Option<PlanKey>,
+    plan: RenderPlan,
+}
+
+impl PlanCache {
+    /// An empty cache.
+    fn new() -> Self {
+        Self {
+            key: None,
+            plan: RenderPlan::default(),
+        }
+    }
+
+    /// The plan for the scene, built again only when it has to be.
+    fn plan(
+        &mut self,
+        scene: &alita_scene::Scene,
+        camera: alita_compose::Camera,
+        viewport: [u32; 2],
+        selection: &[NodeId],
+        shading: ShadingMode,
+        theme: Theme,
+    ) -> &RenderPlan {
+        let key = PlanKey {
+            revision: scene.revision(),
+            selection: selection.to_vec(),
+            shading,
+            theme,
+            viewport,
+        };
+        if self.key.as_ref() == Some(&key) {
+            // The camera may have moved: the model has not.
+            self.plan.camera = camera;
+            return &self.plan;
+        }
+
+        let tokens = theme.tokens();
+        self.plan = compose(
+            scene,
+            camera,
+            viewport,
+            selection,
+            Shading {
+                mode: shading,
+                background: tokens.viewport_background.normalized(),
+                wireframe: tokens.wireframe.normalized(),
+                selected: tokens.selection.normalized(),
+            },
+        );
+        self.key = Some(key);
+        &self.plan
     }
 }
 
@@ -136,7 +213,7 @@ impl AlitaApp {
             renderer: Arc::new(Mutex::new(None)),
             viewport: [1280, 720],
             viewport_rect: egui::Rect::NOTHING,
-            plan: RenderPlan::default(),
+            plan_cache: PlanCache::new(),
             canvas_plan: CanvasPlan::new([1280, 720]),
             document_stamp: None,
             last_check: std::time::Instant::now(),
@@ -185,7 +262,7 @@ impl AlitaApp {
                 self.last_error = None;
                 // The file on disk is now what the session holds, so the
                 // window must not think it has changed underneath.
-                if id == "file.open" || id == "file.save" {
+                if id == "file.open" || id == "file.save" || id == "file.reload" {
                     self.document_stamp = self
                         .session
                         .document
@@ -215,20 +292,14 @@ impl AlitaApp {
     ///
     /// The background comes from the theme, so the scene sits in the colour
     /// the palette asks for.
-    pub fn plan(&self, viewport: [u32; 2]) -> RenderPlan {
-        let tokens = self.theme.tokens();
-        compose(
-            &self.session.scene,
-            self.session.camera,
-            viewport,
-            &self.session.selection,
-            Shading {
-                mode: self.session.shading,
-                background: tokens.viewport_background.normalized(),
-                wireframe: tokens.wireframe.normalized(),
-                selected: tokens.selection.normalized(),
-            },
-        )
+    pub fn plan(&mut self, viewport: [u32; 2]) -> &RenderPlan {
+        let scene = &self.session.scene;
+        let camera = self.session.camera;
+        let selection = &self.session.selection;
+        let shading = self.session.shading;
+        let theme = self.theme;
+        self.plan_cache
+            .plan(scene, camera, viewport, selection, shading, theme)
     }
 
     /// The canvas, built for a frame.
@@ -252,7 +323,7 @@ impl AlitaApp {
 
     /// The plan of the last frame.
     pub fn last_plan(&self) -> &RenderPlan {
-        &self.plan
+        &self.plan_cache.plan
     }
 
     /// The canvas plan of the last frame.
@@ -281,7 +352,10 @@ impl AlitaApp {
             return false;
         }
         self.document_stamp = Some(stamp);
-        self.run_command("file.open", &serde_json::json!({"path": path}))
+        // The file is the document, so the model that is on the screen is
+        // read again. The history is kept: the change can be undone like
+        // any other.
+        self.run_command("file.reload", &serde_json::json!({"path": path}))
     }
 
     /// The egui view of the whole window.
@@ -349,18 +423,26 @@ impl AlitaApp {
     fn render_scene(&mut self) {
         // The plans are built before the renderer is locked, because
         // building them needs the whole app and the lock borrows part of it.
-        let plan = self.plan(self.viewport);
         let canvas = self.build_canvas(self.viewport);
+        self.canvas_plan = canvas;
+        let renderer = self.renderer.clone();
 
-        let Ok(mut guard) = self.renderer.lock() else {
+        let scene = &self.session.scene;
+        let camera = self.session.camera;
+        let selection = &self.session.selection;
+        let shading = self.session.shading;
+        let theme = self.theme;
+        let plan = self
+            .plan_cache
+            .plan(scene, camera, self.viewport, selection, shading, theme);
+
+        let Ok(mut guard) = renderer.lock() else {
             return;
         };
         let Some(renderer) = guard.as_mut() else {
             return;
         };
-        renderer.prepare_frame(&plan, &canvas);
-        self.plan = plan;
-        self.canvas_plan = canvas;
+        renderer.prepare_frame(plan, &self.canvas_plan);
     }
 
     /// The status bar along the bottom.
@@ -474,7 +556,7 @@ impl AlitaApp {
             .session
             .scene
             .node(id)
-            .map(|n| (n.name.clone(), n.transform, n.material.clone()))
+            .map(|n| (n.name.clone(), n.transform, n.material().clone()))
         else {
             return;
         };
@@ -726,17 +808,25 @@ impl AlitaApp {
             });
         }
 
+        let mut orbit: Option<(f32, f32)> = None;
         if response.dragged()
             && let Some(state) = self.drag.as_mut()
         {
             // The angle comes from where the drag began, so the camera turns
             // at the same speed however far it has already turned.
             state.travel += response.drag_delta();
-            let target = self.session.camera.target;
-            let radius = self.session.camera.position.distance(target).max(0.01);
-            let (yaw, pitch) = orbit_angles(state.start_yaw, state.start_pitch, state.travel);
-            let position = spherical_position(target, radius, yaw, pitch);
-            self.session.camera = Camera::orbit(position, target);
+            orbit = Some(orbit_angles(state.start_yaw, state.start_pitch, state.travel));
+        }
+        if let Some((yaw, pitch)) = orbit {
+            // The drag is a command, so the command line turns the view the
+            // same way the pointer does.
+            self.run_command(
+                "viewport.orbit",
+                &serde_json::json!({
+                    "yaw": yaw.to_degrees(),
+                    "pitch": pitch.to_degrees(),
+                }),
+            );
         }
 
         if response.drag_stopped() {
@@ -972,6 +1062,7 @@ pub fn viewport_size(ui: &egui::Ui) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alita_geom::spherical_position;
 
     #[test]
     fn a_new_app_has_a_scene() {
@@ -1033,7 +1124,7 @@ mod tests {
 
     #[test]
     fn the_plan_covers_the_scene() {
-        let app = AlitaApp::new();
+        let mut app = AlitaApp::new();
         let plan = app.plan([800, 600]);
         assert_eq!(plan.item_count(), 1);
         assert!(plan.triangle_count() > 0);
@@ -1084,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pointer_orbits_the_same_way_the_engine_does() {
+    fn the_orbit_command_puts_the_camera_where_it_is_told() {
         let mut app = AlitaApp::new();
         app.run_command(
             "viewport.orbit",
@@ -1102,6 +1193,74 @@ mod tests {
             (camera.position - expected).length() < 1e-3,
             "the camera sits at {:?} instead of {expected:?}",
             camera.position
+        );
+    }
+
+    #[test]
+    fn the_orbit_command_keeps_the_distance_from_the_point_it_looks_at() {
+        // The distance is how far the camera stands from the point it looks
+        // at, and not how far it stands from the world.
+        let mut app = AlitaApp::new();
+        app.session.camera = Camera::orbit(
+            alita_geom::Vec3::new(10.0, 5.0, 0.0),
+            alita_geom::Vec3::new(10.0, 0.0, 0.0),
+        );
+        app.run_command("viewport.orbit", &serde_json::json!({"yaw": 45.0, "pitch": 0.0}));
+
+        let camera = app.session.camera;
+        let distance = camera.position.distance(camera.target);
+        assert!(
+            (distance - 5.0).abs() < 1e-3,
+            "the camera stands {distance} from what it looks at instead of 5"
+        );
+    }
+
+    #[test]
+    fn the_pointer_orbits_the_same_way_the_engine_does() {
+        let (ctx, mut input) = window();
+        let mut app = AlitaApp::new();
+
+        // A frame, so that the app knows where the viewport is.
+        frame(&ctx, &mut app, &input);
+
+        let start = app.viewport_rect.center();
+        let end = egui::Pos2::new(start.x + 60.0, start.y + 20.0);
+
+        // The pointer is pressed in the viewport.
+        input.events.push(egui::Event::PointerMoved(start));
+        input.events.push(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        frame(&ctx, &mut app, &input);
+
+        // And dragged.
+        input.events.clear();
+        input.events.push(egui::Event::PointerMoved(end));
+        frame(&ctx, &mut app, &input);
+
+        // Where the pointer left the camera.
+        let dragged = app.session.camera;
+        let (yaw, pitch) = spherical_angles(dragged.position - dragged.target);
+
+        // The command is given the same angles, from the same camera.
+        app.session.camera = Camera::default();
+        app.run_command(
+            "viewport.orbit",
+            &serde_json::json!({
+                "yaw": yaw.to_degrees(),
+                "pitch": pitch.to_degrees(),
+            }),
+        );
+        let commanded = app.session.camera;
+
+        assert!(
+            (dragged.position - commanded.position).length() < 1e-3,
+            "the pointer and the command put the camera in different places: {:?} against {:?}",
+            dragged.position,
+            commanded.position
         );
     }
 
@@ -1553,6 +1712,37 @@ mod tests {
     }
 
     #[test]
+    fn the_picture_is_built_again_only_when_the_model_changes() {
+        let mut app = AlitaApp::new();
+        let generation = app.plan([800, 600]).generation;
+
+        // The camera moves: the model is the same, so the picture is the
+        // same and the buffers of the card are kept.
+        app.session.camera = Camera::orbit(
+            alita_geom::Vec3::new(1.0, 2.0, 3.0),
+            alita_geom::Vec3::ZERO,
+        );
+        let camera = app.session.camera;
+        let after = app.plan([800, 600]);
+        assert_eq!(
+            after.generation, generation,
+            "the model was built again although nothing changed"
+        );
+        assert_eq!(
+            after.camera.position, camera.position,
+            "the camera of the picture is not up to date"
+        );
+
+        // The model changes: the picture is built again.
+        app.run_command("object.add", &serde_json::json!({"shape": "cube"}));
+        let changed = app.plan([800, 600]);
+        assert_ne!(
+            changed.generation, generation,
+            "the model was not built again although it changed"
+        );
+    }
+
+    #[test]
     fn the_window_does_not_change_the_scene() {
         // The window is a view: laying it out may not touch the model.
         let ctx = egui::Context::default();
@@ -1561,6 +1751,49 @@ mod tests {
         app.ui(&ctx);
         app.ui(&ctx);
         assert_eq!(app.session.scene.node_count(), before);
+    }
+
+    #[test]
+    fn the_window_keeps_the_history_when_the_file_changes_under_it() {
+        let mut app = AlitaApp::new();
+        let path = std::env::temp_dir()
+            .join(format!("alita-ui-reload-{}.gltf", std::process::id()));
+
+        // A document on disk, and then the window looking at it.
+        app.run_command(
+            "file.save",
+            &serde_json::json!({"path": path.to_string_lossy()}),
+        );
+        app.run_command(
+            "file.open",
+            &serde_json::json!({"path": path.to_string_lossy()}),
+        );
+        app.run_command("object.add", &serde_json::json!({"shape": "cube"}));
+        let depth = app.session.undo_depth();
+
+        // Another program writes to the file.
+        let mut other = AlitaApp::new();
+        other.run_command("object.add", &serde_json::json!({"shape": "sphere"}));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        other.run_command(
+            "file.save",
+            &serde_json::json!({"path": path.to_string_lossy()}),
+        );
+
+        // The window notices, and keeps the history: the change is undone
+        // like any other.
+        app.last_check = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        assert!(
+            app.reload_if_changed(),
+            "the window did not notice that the file had changed"
+        );
+        assert_eq!(app.session.scene.node_count(), 2, "the file was not read");
+        assert!(
+            app.session.undo_depth() > depth,
+            "the reload threw the history away"
+        );
+
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

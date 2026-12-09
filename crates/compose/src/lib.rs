@@ -289,6 +289,13 @@ pub struct RenderPlan {
     pub background: [f32; 3],
     /// The mode the scene was drawn in.
     pub shading: ShadingMode,
+    /// A number that says what the plan holds.
+    ///
+    /// The renderer uses it to know when the geometry has changed and the
+    /// buffers have to be filled again. The plan is built from the scene,
+    /// the selection and the way the scene is shaded, so those are what
+    /// the number is worked out from.
+    pub generation: u64,
 }
 
 impl RenderPlan {
@@ -306,6 +313,21 @@ impl RenderPlan {
     pub fn vertex_count(&self) -> usize {
         self.items.iter().map(|i| i.vertices.len()).sum()
     }
+}
+
+/// A number that says what the plan holds.
+///
+/// The renderer uses it to know when the geometry has changed and the
+/// buffers have to be filled again. The plan is built from the scene, the
+/// selection and the way the scene is shaded, so those are what the number
+/// is worked out from.
+fn generation(scene: &Scene, selection: &[NodeId], shading: ShadingMode) -> u64 {
+    let mut hash = scene.revision();
+    hash = hash.wrapping_mul(31).wrapping_add(shading as u64);
+    for id in selection {
+        hash = hash.wrapping_mul(31).wrapping_add(id.0 as u64);
+    }
+    hash
 }
 
 /// Build a render plan from a scene.
@@ -330,6 +352,7 @@ pub fn compose(
         viewport,
         background: shading.background,
         shading: shading.mode,
+        generation: generation(scene, selection, shading.mode),
     };
 
     for id in scene.ids() {
@@ -347,22 +370,15 @@ pub fn compose(
         let model = world.to_matrix();
         let normal_matrix = model.inverse().transpose();
 
-        // The mesh may have no normals yet, so compute them if needed.
-        let mut mesh = mesh.clone();
-        if mesh.normals.len() != mesh.positions.len() {
-            mesh.compute_normals();
-        }
-
-        let material = MaterialParams {
-            base_color: node.material.base_color,
-            roughness: node.material.roughness,
-            metallic: node.material.metallic,
-            model: model.to_cols_array_2d(),
-        };
-
         // The wireframe is the edges of the mesh, and there are no
         // surfaces to draw.
         if shading.mode == ShadingMode::Wireframe {
+            let material = MaterialParams {
+                base_color: node.material().base_color,
+                roughness: node.material().roughness,
+                metallic: node.material().metallic,
+                model: model.to_cols_array_2d(),
+            };
             // The wire of a selected object is in the selection colour,
             // so that it is clear which object is selected. This is what
             // Blender does in its wireframe shading.
@@ -371,7 +387,7 @@ pub fn compose(
             } else {
                 shading.wireframe
             };
-            let edges = wireframe_edges(&mesh, &model, colour);
+            let edges = wireframe_edges(mesh, &model, colour);
             if edges.is_empty() {
                 continue;
             }
@@ -388,91 +404,117 @@ pub fn compose(
             continue;
         }
 
-        let triangles = mesh.triangles();
-        if triangles.is_empty() {
-            continue;
-        }
-
-        // Vertices are expanded per triangle so the index buffer is trivial
-        // and each triangle can carry its own flat normal.
-        let mut vertices = Vec::with_capacity(triangles.len() * 3);
-        let mut indices = Vec::with_capacity(triangles.len() * 3);
-        let mut base = 0u32;
-
-        for tri in triangles {
-            let mut face_normal = Vec3::ZERO;
-            let mut corners = [Vec3::ZERO; 3];
-
-            // The tangent says which way the texture runs across the
-            // surface, and is the same for the whole triangle.
-            let tangent = tangent_of(&mesh, tri);
-            let tangent_world =
-                normal_matrix.transform_vector3(Vec3::new(tangent[0], tangent[1], tangent[2]));
-            for (k, &vi) in tri.iter().enumerate() {
-                let p = mesh.positions[vi as usize];
-                corners[k] = p;
-                face_normal += normal_matrix
-                    .transform_vector3(mesh.normals[vi as usize]);
-            }
-            face_normal = face_normal.normalize_or_zero();
-
-            for k in 0..3 {
-                let vi = tri[k];
-                let normal = if mesh.normals[vi as usize].length_squared() > 0.0 {
-                    normal_matrix
-                        .transform_vector3(mesh.normals[vi as usize])
-                        .normalize_or_zero()
-                } else {
-                    face_normal
-                };
-                vertices.push(Vertex {
-                    position: model.transform_point3(corners[k]).to_array(),
-                    normal: normal.to_array(),
-                    color: [
-                        node.material.base_color[0],
-                        node.material.base_color[1],
-                        node.material.base_color[2],
-                        1.0,
-                    ],
-                    uv: mesh.uv_of(vi).to_array(),
-                    roughness: node.material.roughness,
-                    metallic: node.material.metallic,
-                    normal_scale: node.material.normal_scale,
-                    tangent: [
-                        tangent_world.x,
-                        tangent_world.y,
-                        tangent_world.z,
-                        tangent[3],
-                    ],
-                });
-                indices.push(base);
-                base += 1;
-            }
-        }
-
-        // The pictures of the material are put in the plan, and the item
-        // says which ones are its own. The solid shading leaves them out:
-        // a solid surface is the colour of its material and nothing else.
-        let textures = if shading.mode == ShadingMode::Material {
-            material_textures(&mut plan, &node.material)
+        // The mesh may have no normals yet, so they are worked out here,
+        // into a buffer of their own: the mesh in the scene is not touched.
+        let worked = if mesh.normals.len() == mesh.positions.len() {
+            None
         } else {
-            MaterialTextures::default()
+            Some(mesh.computed_normals())
         };
+        let normals = worked.as_deref().unwrap_or(&mesh.normals);
 
-        plan.items.push(DrawItem {
-            name: node.name.clone(),
-            node: id,
-            vertices,
-            indices,
-            material,
-            textures,
-            selected: selection.contains(&id),
-            edges: Vec::new(),
-        });
+        // The faces are grouped by the material they are drawn with: a mesh
+        // may be made of several pieces, each with its own material, and
+        // each piece is drawn on its own.
+        for (slot, faces) in mesh.faces_by_material() {
+            let paint = node.material_at(slot).unwrap_or_else(|| node.material());
+
+            let triangles: Vec<[u32; 3]> = faces
+                .iter()
+                .flat_map(|&face| mesh.face_triangles(face))
+                .collect();
+            if triangles.is_empty() {
+                continue;
+            }
+
+            // Vertices are expanded per triangle so the index buffer is trivial
+            // and each triangle can carry its own flat normal.
+            let mut vertices = Vec::with_capacity(triangles.len() * 3);
+            let mut indices = Vec::with_capacity(triangles.len() * 3);
+            let mut base = 0u32;
+
+            for tri in triangles {
+                let mut face_normal = Vec3::ZERO;
+                let mut corners = [Vec3::ZERO; 3];
+
+                // The tangent says which way the texture runs across the
+                // surface, and is the same for the whole triangle.
+                let tangent = tangent_of(mesh, tri);
+                let tangent_world =
+                    normal_matrix.transform_vector3(Vec3::new(tangent[0], tangent[1], tangent[2]));
+                for (k, &vi) in tri.iter().enumerate() {
+                    let p = mesh.positions[vi as usize];
+                    corners[k] = p;
+                    face_normal += normal_matrix
+                        .transform_vector3(normals[vi as usize]);
+                }
+                face_normal = face_normal.normalize_or_zero();
+
+                for k in 0..3 {
+                    let vi = tri[k];
+                    let normal = if normals[vi as usize].length_squared() > 0.0 {
+                        normal_matrix
+                            .transform_vector3(normals[vi as usize])
+                            .normalize_or_zero()
+                    } else {
+                        face_normal
+                    };
+                    vertices.push(Vertex {
+                        position: model.transform_point3(corners[k]).to_array(),
+                        normal: normal.to_array(),
+                        color: [
+                            paint.base_color[0],
+                            paint.base_color[1],
+                            paint.base_color[2],
+                            1.0,
+                        ],
+                        uv: mesh.uv_of(vi).to_array(),
+                        roughness: paint.roughness,
+                        metallic: paint.metallic,
+                        normal_scale: paint.normal_scale,
+                        tangent: [
+                            tangent_world.x,
+                            tangent_world.y,
+                            tangent_world.z,
+                            tangent[3],
+                        ],
+                    });
+                    indices.push(base);
+                    base += 1;
+                }
+            }
+
+            // The pictures of the material are put in the plan, and the item
+            // says which ones are its own. The solid shading leaves them out:
+            // a solid surface is the colour of its material and nothing else.
+            let textures = if shading.mode == ShadingMode::Material {
+                material_textures(&mut plan, paint)
+            } else {
+                MaterialTextures::default()
+            };
+
+            plan.items.push(DrawItem {
+                name: node.name.clone(),
+                node: id,
+                vertices,
+                indices,
+                material: MaterialParams {
+                    base_color: paint.base_color,
+                    roughness: paint.roughness,
+                    metallic: paint.metallic,
+                    model: model.to_cols_array_2d(),
+                },
+                textures,
+                selected: selection.contains(&id),
+                edges: Vec::new(),
+            });
+        }
     }
 
     plan
 }
+
+
 
 /// How wide the wireframe is on the screen, in pixels.
 ///
@@ -761,7 +803,7 @@ mod tests {
     fn a_material_with_a_picture_puts_the_picture_in_the_plan() {
         let mut scene = sample_scene();
         let cube = scene.find_by_name("Cube").expect("cube");
-        scene.node_mut(cube).unwrap().material.base_color_texture = Some(a_picture());
+        scene.node_mut(cube).unwrap().material_mut().base_color_texture = Some(a_picture());
 
         let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
         assert_eq!(plan.textures.len(), 1, "the picture is not in the plan");
@@ -778,7 +820,7 @@ mod tests {
     fn a_material_with_a_picture_of_the_roughness_puts_it_in_the_plan() {
         let mut scene = sample_scene();
         let cube = scene.find_by_name("Cube").expect("cube");
-        scene.node_mut(cube).unwrap().material.metallic_roughness_texture =
+        scene.node_mut(cube).unwrap().material_mut().metallic_roughness_texture =
             Some(a_picture());
 
         let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
@@ -856,7 +898,7 @@ mod tests {
     fn the_solid_shading_leaves_the_pictures_out() {
         let mut scene = sample_scene();
         let cube = scene.find_by_name("Cube").expect("cube");
-        scene.node_mut(cube).unwrap().material.base_color_texture = Some(a_picture());
+        scene.node_mut(cube).unwrap().material_mut().base_color_texture = Some(a_picture());
 
         let solid = compose(
             &scene,
@@ -912,7 +954,7 @@ mod tests {
     fn a_material_with_a_picture_of_the_normal_puts_it_in_the_plan() {
         let mut scene = sample_scene();
         let cube = scene.find_by_name("Cube").expect("cube");
-        scene.node_mut(cube).unwrap().material.normal_texture = Some(a_picture());
+        scene.node_mut(cube).unwrap().material_mut().normal_texture = Some(a_picture());
 
         let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
         assert_eq!(plan.textures.len(), 1, "the picture is not in the plan");
@@ -974,8 +1016,8 @@ mod tests {
         let cube = scene.find_by_name("Cube").expect("cube");
         let sphere = scene.find_by_name("Sphere").expect("sphere");
         let picture = a_picture();
-        scene.node_mut(cube).unwrap().material.base_color_texture = Some(picture.clone());
-        scene.node_mut(sphere).unwrap().material.base_color_texture = Some(picture);
+        scene.node_mut(cube).unwrap().material_mut().base_color_texture = Some(picture.clone());
+        scene.node_mut(sphere).unwrap().material_mut().base_color_texture = Some(picture);
 
         let plan = compose(&scene, Camera::default(), [800, 600], &[], shading(ShadingMode::Material));
         assert_eq!(plan.textures.len(), 1, "the picture is in the plan twice");

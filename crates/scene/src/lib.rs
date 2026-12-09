@@ -134,6 +134,9 @@ pub struct Sampler {
     pub min_filter: Filter,
 }
 
+/// The material a node is drawn with when it has none of its own.
+static DEFAULT_MATERIAL: std::sync::OnceLock<Material> = std::sync::OnceLock::new();
+
 /// One object in the scene.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
@@ -146,11 +149,26 @@ pub struct Node {
     /// The node's transform relative to its parent.
     pub transform: Transform,
     /// The mesh to draw, if the node is a drawable object.
-    pub mesh: Option<Mesh>,
-    /// How the mesh is shaded.
-    pub material: Material,
+    ///
+    /// The mesh is behind an Arc, so that a snapshot of the scene costs
+    /// nothing: the history keeps the meshes it has, and a mesh is only
+    /// copied when it is changed.
+    pub mesh: Option<Arc<Mesh>>,
+    /// The materials of the node, by slot.
+    ///
+    /// A face of the mesh says which slot it is drawn with, so a mesh may
+    /// be made of several pieces, each with its own material. The first
+    /// slot is the one the node is drawn with when nothing else is asked
+    /// for, and the one a file that has a single material is read into.
+    pub materials: Vec<Material>,
     /// Whether the node is drawn.
     pub visible: bool,
+    /// Whether the node has been removed.
+    ///
+    /// A removed node keeps its place in the list, so that the ids of the
+    /// nodes around it stay the same. It is not part of the scene any more,
+    /// and it is not counted with the nodes that are.
+    pub removed: bool,
 }
 
 impl Node {
@@ -162,14 +180,63 @@ impl Node {
             children: Vec::new(),
             transform: Transform::IDENTITY,
             mesh: None,
-            material: Material::default(),
+            materials: vec![Material::default()],
             visible: true,
+            removed: false,
         }
     }
 
     /// Whether the node draws anything.
     pub fn is_drawable(&self) -> bool {
         self.mesh.is_some()
+    }
+
+    /// The material of the first slot.
+    ///
+    /// A node always has a material to draw with: when it has none of its
+    /// own it is drawn with the default one.
+    pub fn material(&self) -> &Material {
+        self.materials
+            .first()
+            .unwrap_or_else(|| DEFAULT_MATERIAL.get_or_init(Material::default))
+    }
+
+    /// The material of a slot, or None when the node has no such slot.
+    pub fn material_at(&self, slot: u32) -> Option<&Material> {
+        self.materials.get(slot as usize)
+    }
+
+    /// The material of the first slot, to change.
+    ///
+    /// A node always has a slot to change: one is made when there is none.
+    pub fn material_mut(&mut self) -> &mut Material {
+        if self.materials.is_empty() {
+            self.materials.push(Material::default());
+        }
+        &mut self.materials[0]
+    }
+
+    /// Set the material of a slot, adding slots as needed.
+    ///
+    /// The pictures of the material that was there are kept: setting a
+    /// colour is not a reason to lose the textures that go with it.
+    pub fn set_material_at(&mut self, slot: u32, material: Material) {
+        let slot = slot as usize;
+        if slot >= self.materials.len() {
+            self.materials.resize(slot + 1, Material::default());
+        }
+        let old = self.materials[slot].clone();
+        self.materials[slot] = Material {
+            base_color: material.base_color,
+            roughness: material.roughness,
+            metallic: material.metallic,
+            base_color_texture: material.base_color_texture.or(old.base_color_texture),
+            metallic_roughness_texture: material
+                .metallic_roughness_texture
+                .or(old.metallic_roughness_texture),
+            normal_texture: material.normal_texture.or(old.normal_texture),
+            normal_scale: material.normal_scale,
+        };
     }
 }
 
@@ -180,6 +247,12 @@ pub struct Scene {
     nodes: Vec<Node>,
     /// The nodes with no parent: the roots of the tree.
     roots: Vec<NodeId>,
+    /// A number that changes whenever the scene changes.
+    ///
+    /// The window uses it to know when the picture has to be built again,
+    /// so that turning the camera does not build the model all over again.
+    #[serde(skip)]
+    revision: u64,
 }
 
 impl Scene {
@@ -189,8 +262,12 @@ impl Scene {
     }
 
     /// How many nodes the scene has.
+    ///
+    /// A node that has been removed is not counted: it keeps its place in
+    /// the list, so that the ids of the nodes around it stay the same, but
+    /// it is not part of the scene any more.
     pub fn node_count(&self) -> usize {
-        self.nodes.len()
+        self.nodes.iter().filter(|node| !node.removed).count()
     }
 
     /// How many root nodes the scene has.
@@ -203,25 +280,47 @@ impl Scene {
         &self.roots
     }
 
+    /// A number that changes whenever the scene changes.
+    ///
+    /// Two scenes with the same number hold the same model, so a picture
+    /// that was built from one of them is still the right picture for the
+    /// other.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Say that the scene has changed.
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// The node with the given id.
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(id.index())
     }
 
     /// The node with the given id, for modification.
+    ///
+    /// The scene is marked as changed, because the node may be.
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
+        self.changed();
         self.nodes.get_mut(id.index())
     }
 
-    /// Every node id, in creation order.
+    /// Every node id that is still in the scene, in creation order.
     pub fn ids(&self) -> impl Iterator<Item = NodeId> {
-        (0..self.nodes.len()).map(|i| NodeId(i as u32))
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| !node.removed)
+            .map(|(index, _)| NodeId(index as u32))
     }
 
     /// Add a node under the given parent (or as a root when there is none).
     ///
     /// Returns the new node's id.
     pub fn add_node(&mut self, name: impl Into<String>, parent: Option<NodeId>) -> NodeId {
+        self.changed();
         let id = NodeId(self.nodes.len() as u32);
         let mut node = Node::new(name);
         node.parent = parent;
@@ -247,7 +346,7 @@ impl Scene {
     ) -> NodeId {
         let id = self.add_node(name, parent);
         if let Some(node) = self.nodes.get_mut(id.index()) {
-            node.mesh = Some(mesh);
+            node.mesh = Some(Arc::new(mesh));
         }
         id
     }
@@ -260,6 +359,7 @@ impl Scene {
         if self.node(id).is_none() {
             return Vec::new();
         }
+        self.changed();
         let mut removed = Vec::new();
         self.collect_subtree(id, &mut removed);
         removed.sort_unstable();
@@ -274,13 +374,15 @@ impl Scene {
         self.roots.retain(|r| *r != id);
 
         // Remove the nodes, keeping the ids of the survivors stable by marking
-        // the removed ones as tombstones rather than reindexing.
+        // the removed ones as tombstones rather than reindexing. A tombstone
+        // is not part of the scene any more, so it is not counted with the
+        // nodes that are.
         for r in &removed {
             if let Some(node) = self.nodes.get_mut(r.index()) {
+                node.removed = true;
                 node.children.clear();
                 node.parent = None;
                 node.mesh = None;
-                node.name = String::new();
             }
         }
         removed
@@ -376,6 +478,7 @@ impl Scene {
             }
             None => self.roots.push(id),
         }
+        self.changed();
         true
     }
 
@@ -456,7 +559,7 @@ pub fn sample_scene() -> Scene {
     let floor = alita_mesh::plane(20.0, 4);
     let floor_id = scene.add_mesh("Floor", floor, None);
     if let Some(node) = scene.node_mut(floor_id) {
-        node.material = Material {
+        node.materials = vec![Material {
             base_color: [0.25, 0.26, 0.28],
             roughness: 0.9,
             metallic: 0.0,
@@ -464,14 +567,14 @@ pub fn sample_scene() -> Scene {
             metallic_roughness_texture: None,
             normal_texture: None,
             normal_scale: 1.0,
-        };
+        }];
     }
 
     let cube = alita_mesh::cube(2.0);
     let cube_id = scene.add_mesh("Cube", cube, None);
     if let Some(node) = scene.node_mut(cube_id) {
         node.transform = Transform::from_translation(Vec3::new(-2.5, 1.0, 0.0));
-        node.material = Material {
+        node.materials = vec![Material {
             base_color: [0.85, 0.35, 0.3],
             roughness: 0.45,
             metallic: 0.0,
@@ -479,14 +582,14 @@ pub fn sample_scene() -> Scene {
             metallic_roughness_texture: None,
             normal_texture: None,
             normal_scale: 1.0,
-        };
+        }];
     }
 
     let sphere = alita_mesh::sphere(1.2, 24, 16);
     let sphere_id = scene.add_mesh("Sphere", sphere, None);
     if let Some(node) = scene.node_mut(sphere_id) {
         node.transform = Transform::from_translation(Vec3::new(2.5, 1.2, 0.0));
-        node.material = Material {
+        node.materials = vec![Material {
             base_color: [0.3, 0.55, 0.85],
             roughness: 0.3,
             metallic: 0.1,
@@ -494,7 +597,7 @@ pub fn sample_scene() -> Scene {
             metallic_roughness_texture: None,
             normal_texture: None,
             normal_scale: 1.0,
-        };
+        }];
     }
 
     scene
@@ -536,6 +639,37 @@ mod tests {
         // The parent's child list no longer points at the removed node.
         assert!(s.node(root).is_some());
         assert!(s.node(root).unwrap().children.is_empty());
+    }
+
+    #[test]
+    fn a_removed_node_is_not_counted() {
+        let mut s = Scene::new();
+        let root = s.add_node("Root", None);
+        assert_eq!(s.node_count(), 1);
+
+        s.remove_node(root);
+        assert_eq!(s.node_count(), 0, "the removed node was still counted");
+        assert!(
+            s.ids().next().is_none(),
+            "the removed node is still in the scene"
+        );
+    }
+
+    #[test]
+    fn the_scene_says_when_it_has_changed() {
+        let mut s = Scene::new();
+        let before = s.revision();
+
+        let id = s.add_node("Node", None);
+        assert_ne!(s.revision(), before, "the scene did not say it had changed");
+
+        let after = s.revision();
+        s.set_transform(id, Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)));
+        assert_ne!(
+            s.revision(),
+            after,
+            "the scene did not say it had changed"
+        );
     }
 
     #[test]

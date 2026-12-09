@@ -393,6 +393,14 @@ pub struct Renderer {
     /// The pictures that have been given to the GPU. The same picture is
     /// only given once, however many frames it is in.
     textures: Vec<TextureEntry>,
+    /// The vertex buffers of the geometry of the plan.
+    ///
+    /// They are kept while the plan holds the same geometry, so that
+    /// turning the camera does not send the model to the card all over
+    /// again.
+    item_buffers: Vec<wgpu::Buffer>,
+    /// The generation the buffers were filled for.
+    generation: Option<u64>,
 }
 
 /// A picture that has been given to the GPU.
@@ -884,6 +892,8 @@ impl Renderer {
             size: [width.max(1), height.max(1)],
             frame_buffers: Vec::new(),
             textures: Vec::new(),
+            item_buffers: Vec::new(),
+            generation: None,
         }
     }
 
@@ -1042,19 +1052,39 @@ impl Renderer {
         // that were given last time are used again when they are the same.
         let groups = self.upload_textures(&plan.textures);
 
-        // Upload the geometry. The buffers are kept until the next frame so
-        // the GPU is never reading a buffer that has been freed.
+        // The buffers of the last frame are kept until this one is drawn,
+        // so that the GPU is never reading a buffer that has been freed.
         self.frame_buffers.clear();
+
+        // The geometry is sent to the card again only when it has changed.
+        // The bands of the wire are made from the camera, so they are made
+        // again every frame.
+        let same = self.generation == Some(plan.generation);
+        if !same {
+            // The old buffers are kept for this frame, so that the GPU is
+            // never reading a buffer that has been freed.
+            self.frame_buffers.append(&mut self.item_buffers);
+            self.generation = Some(plan.generation);
+        }
+
         let mut draws: Vec<(wgpu::Buffer, u32, MaterialTextures)> = Vec::new();
         let mut wires: Vec<(wgpu::Buffer, u32)> = Vec::new();
+        let mut filled = 0usize;
         for item in &plan.items {
             if !item.vertices.is_empty() && !item.indices.is_empty() {
-                let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("alita vertices"),
-                    contents: bytemuck::cast_slice(&item.vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-                self.frame_buffers.push(buffer.clone());
+                let buffer = match self.item_buffers.get(filled) {
+                    Some(buffer) => buffer.clone(),
+                    None => {
+                        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("alita vertices"),
+                            contents: bytemuck::cast_slice(&item.vertices),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        });
+                        self.item_buffers.push(buffer.clone());
+                        buffer
+                    }
+                };
+                filled += 1;
                 draws.push((buffer, item.indices.len() as u32, item.textures));
             }
             // The wireframe is the edges of the mesh, and they are drawn

@@ -1,9 +1,14 @@
 //! Mesh data: the vertices, edges and faces an object is made of.
 //!
-//! L0 foundation. A Mesh stores positions, normals and per-face material slots
-//! as flat arrays, and its faces as index loops into those arrays, so a quad is
-//! four corners rather than two triangles. That keeps the data editable: the
-//! renderer triangulates on the way out, the modeller keeps the quads.
+//! L0 foundation. A Mesh stores positions and normals as flat arrays, and
+//! its faces as index loops into those arrays, so a quad is four corners
+//! rather than two triangles. That keeps the data editable: the renderer
+//! triangulates on the way out, the modeller keeps the quads.
+//!
+//! A face says which of the node's materials it is drawn with, so one mesh
+//! may be made of several pieces, each with its own material. The materials
+//! themselves belong to the node and not to the mesh, because that is where
+//! a modeller expects to find them.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -18,7 +23,11 @@ use serde::{Deserialize, Serialize};
 pub struct Face {
     /// Indices into Mesh::positions, in winding order.
     pub indices: Vec<u32>,
-    /// Index into Mesh::material_slots, or None for the mesh default.
+    /// Which of the node's materials the face is drawn with.
+    ///
+    /// It is the slot of the material, counted from the start of the node's
+    /// list of materials. None means the first one, so a face that was made
+    /// before the node had any materials still has somewhere to go.
     pub material: Option<u32>,
 }
 
@@ -29,6 +38,11 @@ impl Face {
             indices,
             material: None,
         }
+    }
+
+    /// A face over the given vertex indices, drawn with the given material.
+    pub fn with_material(indices: Vec<u32>, material: Option<u32>) -> Self {
+        Self { indices, material }
     }
 
     /// How many vertices the face has.
@@ -63,8 +77,6 @@ pub struct Mesh {
     pub tangents: Vec<[f32; 4]>,
     /// Faces, each a loop of vertex indices.
     pub faces: Vec<Face>,
-    /// The materials the faces use, by slot index.
-    pub material_slots: Vec<String>,
 }
 
 impl Mesh {
@@ -189,17 +201,44 @@ impl Mesh {
     /// concave ones, so a non-convex quad still renders correctly.
     pub fn triangles(&self) -> Vec<[u32; 3]> {
         let mut out = Vec::new();
-        for face in &self.faces {
-            if face.indices.len() < 3 {
-                continue;
-            }
-            if face.indices.len() == 3 {
-                out.push([face.indices[0], face.indices[1], face.indices[2]]);
-                continue;
-            }
-            out.extend(triangulate(&face.indices, &self.positions));
+        for index in 0..self.faces.len() {
+            out.extend(self.face_triangles(index));
         }
         out
+    }
+
+    /// The faces of the mesh, grouped by the material they are drawn with.
+    ///
+    /// The groups come back in the order the materials first appear, so the
+    /// drawing of a mesh does not change when its faces are put in another
+    /// order. A face with no material of its own is drawn with the first
+    /// one, because a mesh always has somewhere for it to go.
+    pub fn faces_by_material(&self) -> Vec<(u32, Vec<usize>)> {
+        let mut groups: Vec<(u32, Vec<usize>)> = Vec::new();
+        for (index, face) in self.faces.iter().enumerate() {
+            let slot = face.material.unwrap_or(0);
+            match groups.iter_mut().find(|(s, _)| *s == slot) {
+                Some((_, faces)) => faces.push(index),
+                None => groups.push((slot, vec![index])),
+            }
+        }
+        groups
+    }
+
+    /// The triangles one face is drawn as.
+    ///
+    /// A face with fewer than three corners is drawn as nothing.
+    pub fn face_triangles(&self, face: usize) -> Vec<[u32; 3]> {
+        let Some(face) = self.faces.get(face) else {
+            return Vec::new();
+        };
+        if face.indices.len() < 3 {
+            return Vec::new();
+        }
+        if face.indices.len() == 3 {
+            return vec![[face.indices[0], face.indices[1], face.indices[2]]];
+        }
+        triangulate(&face.indices, &self.positions)
     }
 
     /// Compute smooth per-vertex normals from the face normals.
@@ -208,6 +247,16 @@ impl Mesh {
     /// Hard edges are not represented: a vertex shared by a cube's faces gets one
     /// averaged normal. Use Mesh::split_hard_edges first when that matters.
     pub fn compute_normals(&mut self) {
+        self.normals = self.computed_normals();
+    }
+
+    /// The normals of the mesh, worked out from its faces.
+    ///
+    /// The mesh is not changed: the normals are worked out into a buffer of
+    /// their own, so a caller can have them without touching the model.
+    /// That matters for the renderer, which wants the normals of a mesh
+    /// that has none without writing them into the document.
+    pub fn computed_normals(&self) -> Vec<Vec3> {
         let mut normals = vec![Vec3::ZERO; self.positions.len()];
         for face in &self.faces {
             let Some(n) = self.face_normal_of(face) else {
@@ -222,7 +271,7 @@ impl Mesh {
         for n in &mut normals {
             *n = n.normalize_or_zero();
         }
-        self.normals = normals;
+        normals
     }
 
     /// The normal of a face given the face itself.

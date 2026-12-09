@@ -1,6 +1,6 @@
 //! Writing a scene into a glTF file.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -120,9 +120,16 @@ fn build(scene: &Scene) -> Built {
         }
 
         if let Some(mesh) = node.mesh.as_ref() {
-            let material_index =
-                write_material(&mut document, &mut buffer, &mut pictures, &node.material);
-            let mesh_index = write_mesh(&mut document, &mut buffer, mesh, material_index);
+            // The materials of the node are the slots of the file, and each
+            // piece of the mesh is drawn with one of them.
+            let material_indices: Vec<usize> = node
+                .materials
+                .iter()
+                .map(|material| {
+                    write_material(&mut document, &mut buffer, &mut pictures, material)
+                })
+                .collect();
+            let mesh_index = write_mesh(&mut document, &mut buffer, mesh, &material_indices);
             gltf_node.mesh = Some(mesh_index);
         }
 
@@ -270,41 +277,136 @@ fn write_picture(
 }
 
 /// Write one mesh, and return its index.
+///
+/// The mesh is written as one piece per material: the faces of the mesh
+/// say which material they are drawn with, and each group of faces becomes
+/// a piece of the file, which is how the format keeps a mesh that is made
+/// of several materials.
 fn write_mesh(
     document: &mut Document,
     buffer: &mut Vec<u8>,
     mesh: &Mesh,
-    material_index: usize,
+    material_indices: &[usize],
 ) -> usize {
-    let positions = push_floats(document, buffer, &mesh.positions);
-    let normals = push_floats(document, buffer, &normals_of(mesh));
+    let normals = normals_of(mesh);
 
-    let mut indices = Vec::with_capacity(mesh.triangles().len() * 3);
-    for triangle in mesh.triangles() {
-        indices.extend_from_slice(&triangle);
-    }
-    let indices = push_indices(document, buffer, &indices);
+    let mut primitives = Vec::new();
+    for (slot, faces) in mesh.faces_by_material() {
+        // The format keeps the vertices of each piece apart, so a piece
+        // has vertices of its own: the ones its faces use.
+        let (used, remap) = vertices_of(mesh, &faces);
+        let mut indices = Vec::new();
+        for &face in &faces {
+            for triangle in mesh.face_triangles(face) {
+                for vertex in triangle {
+                    indices.push(remap[&vertex]);
+                }
+            }
+        }
 
-    let mut attributes = BTreeMap::new();
-    attributes.insert("POSITION".to_string(), positions);
-    attributes.insert("NORMAL".to_string(), normals);
-    if mesh.has_uvs() {
-        attributes.insert("TEXCOORD_0".to_string(), push_uvs(document, buffer, &mesh.uvs));
+        let positions = push_floats(
+            document,
+            buffer,
+            &used
+                .iter()
+                .map(|&v| mesh.positions[v as usize])
+                .collect::<Vec<_>>(),
+        );
+        let piece_normals = push_floats(
+            document,
+            buffer,
+            &used
+                .iter()
+                .map(|&v| normals[v as usize])
+                .collect::<Vec<_>>(),
+        );
+
+        let mut attributes = BTreeMap::new();
+        attributes.insert("POSITION".to_string(), positions);
+        attributes.insert("NORMAL".to_string(), piece_normals);
+        if mesh.has_uvs() {
+            attributes.insert(
+                "TEXCOORD_0".to_string(),
+                push_uvs(
+                    document,
+                    buffer,
+                    &used
+                        .iter()
+                        .map(|&v| mesh.uv_of(v))
+                        .collect::<Vec<_>>(),
+                ),
+            );
+        }
+        if mesh.has_tangents() {
+            attributes.insert(
+                "TANGENT".to_string(),
+                push_tangents(
+                    document,
+                    buffer,
+                    &used
+                        .iter()
+                        .map(|&v| mesh.tangent_of(v))
+                        .collect::<Vec<_>>(),
+                ),
+            );
+        }
+
+        let indices = push_indices(document, buffer, &indices);
+        primitives.push(Primitive {
+            attributes,
+            indices: Some(indices),
+            material: material_indices.get(slot as usize).copied(),
+            mode: MODE_TRIANGLES,
+        });
     }
-    if mesh.has_tangents() {
-        attributes.insert("TANGENT".to_string(), push_tangents(document, buffer, &mesh.tangents));
+
+    // The format wants every mesh to have at least one piece, so a mesh
+    // with no faces is written as an empty one.
+    if primitives.is_empty() {
+        let mut attributes = BTreeMap::new();
+        attributes.insert("POSITION".to_string(), push_floats(document, buffer, &[]));
+        attributes.insert("NORMAL".to_string(), push_floats(document, buffer, &[]));
+        let indices = push_indices(document, buffer, &[]);
+        primitives.push(Primitive {
+            attributes,
+            indices: Some(indices),
+            material: material_indices.first().copied(),
+            mode: MODE_TRIANGLES,
+        });
     }
 
     document.meshes.push(GltfMesh {
         name: None,
-        primitives: vec![Primitive {
-            attributes,
-            indices: Some(indices),
-            material: Some(material_index),
-            mode: MODE_TRIANGLES,
-        }],
+        primitives,
     });
     document.meshes.len() - 1
+}
+
+/// The vertices the faces of a piece use, and which of them is which.
+///
+/// The map says which of the used vertices each corner of the piece is:
+/// the first one that is met is 0, the next is 1, and so on.
+fn vertices_of(mesh: &Mesh, faces: &[usize]) -> (Vec<u32>, HashMap<u32, u32>) {
+    let mut used: Vec<u32> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    for &face in faces {
+        for triangle in mesh.face_triangles(face) {
+            for vertex in triangle {
+                if seen.insert(vertex) {
+                    used.push(vertex);
+                }
+            }
+        }
+    }
+    // The vertices keep the order they have in the mesh, so that opening a
+    // file and saving it again does not shuffle the corners of the model.
+    used.sort_unstable();
+    let remap = used
+        .iter()
+        .enumerate()
+        .map(|(index, &vertex)| (vertex, index as u32))
+        .collect();
+    (used, remap)
 }
 
 /// The normals of a mesh, worked out if it has none.

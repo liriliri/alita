@@ -9,7 +9,8 @@ by an agent, which calls the same commands the command line dispatches.
 
 ## What it does today
 
-- A scene of objects in a tree, each with a transform and a material.
+- A scene of objects in a tree, each with a transform and its materials. A
+  mesh may be made of several pieces, and each piece has its own material.
 - Polygonal meshes that keep their quads, so they stay editable. The
   renderer triangulates on the way out.
 - Modelling operations: extrude a face, subdivide, move, turn, scale, rename,
@@ -120,7 +121,9 @@ back afterwards, so that the whole edit is one command:
 
 The window watches the file it is showing. When the agent writes to it, the
 window reads it again and shows what is in it now, so the window and the
-agent always look at the same model.
+agent always look at the same model. The reading is a command of its own,
+`file.reload`, and it keeps the history: what was on the screen can be
+undone like anything else.
 
 Worth knowing:
 
@@ -129,6 +132,9 @@ Worth knowing:
   back out with it.
 - Shared meshes are not shared. Two objects pointing at one mesh each get
   their own copy, so editing one does not change the other.
+- A mesh that is made of several pieces keeps all of them, and each piece
+  keeps its own material. Opening a file and saving it again gives back the
+  same model.
 - A file whose meshes are compressed with Draco is refused, with the reason
   given, because half a model is worse than none.
 
@@ -201,8 +207,10 @@ The command line uses the same palettes:
 - The edit mode is young. Vertices, edges and faces can be picked, moved and
   extruded, but there is no sliding an edge along a face, no loop selection,
   no proportional editing and no way to add a vertex by hand.
-- One material per object. There are no material slots yet, though the mesh
-  has room for them.
+- One material per object, as far as the app is concerned. A file whose mesh
+  is made of several pieces keeps all of them, and each piece keeps its own
+  material, but there is no way to add a slot or to give a piece another
+  material from the app.
 - The grid is drawn, not picked. There is no snapping to the grid.
 - The canvas has no gizmos yet: nothing to grab and move with the mouse,
   because the mouse does not change the model.

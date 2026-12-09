@@ -200,15 +200,15 @@ mod tests {
         let mut scene = Scene::new();
         let id = scene.add_mesh("Cube", alita_mesh::Mesh::new(), None);
         if let Some(node) = scene.node_mut(id) {
-            node.material.base_color = [0.25, 0.5, 0.75];
-            node.material.roughness = 0.25;
-            node.material.metallic = 0.75;
+            node.material_mut().base_color = [0.25, 0.5, 0.75];
+            node.material_mut().roughness = 0.25;
+            node.material_mut().metallic = 0.75;
         }
 
         let path = temp_path("material.glb");
         save(&scene, &path).expect("save");
         let back = load(&path).expect("load");
-        let material = &back.node(back.roots()[0]).unwrap().material;
+        let material = &back.node(back.roots()[0]).unwrap().material();
         assert!((material.base_color[1] - 0.5).abs() < 1e-5, "{material:?}");
         assert!((material.roughness - 0.25).abs() < 1e-5, "{material:?}");
         assert!((material.metallic - 0.75).abs() < 1e-5, "{material:?}");
@@ -250,13 +250,13 @@ mod tests {
             sampler: Default::default(),
         };
         if let Some(node) = scene.node_mut(id) {
-            node.material.base_color_texture = Some(picture.into());
+            node.material_mut().base_color_texture = Some(picture.into());
         }
 
         let path = temp_path("picture.glb");
         save(&scene, &path).expect("save");
         let back = load(&path).expect("load");
-        let texture = back.node(back.roots()[0]).unwrap().material.base_color_texture.clone();
+        let texture = back.node(back.roots()[0]).unwrap().material().base_color_texture.clone();
         let texture = texture.expect("the picture was lost");
         assert_eq!(texture.mime, "image/png");
         assert_eq!(&*texture.data, b"not really a picture");
@@ -301,7 +301,7 @@ mod tests {
             sampler: Default::default(),
         };
         if let Some(node) = scene.node_mut(id) {
-            node.material.base_color_texture = Some(picture.into());
+            node.material_mut().base_color_texture = Some(picture.into());
         }
 
         let path = temp_path("decoded.glb");
@@ -309,7 +309,7 @@ mod tests {
         let back = load(&path).expect("load");
         let texture = back.node(back.roots()[0])
             .unwrap()
-            .material
+            .material()
             .base_color_texture
             .clone()
             .expect("the picture was lost");
@@ -370,7 +370,7 @@ mod tests {
             },
         };
         if let Some(node) = scene.node_mut(id) {
-            node.material.base_color_texture = Some(picture.into());
+            node.material_mut().base_color_texture = Some(picture.into());
         }
 
         let path = temp_path("sampler.glb");
@@ -378,7 +378,7 @@ mod tests {
         let back = load(&path).expect("load");
         let texture = back.node(back.roots()[0])
             .unwrap()
-            .material
+            .material()
             .base_color_texture
             .clone()
             .expect("the picture was lost");
@@ -401,7 +401,7 @@ mod tests {
             sampler: Default::default(),
         };
         if let Some(node) = scene.node_mut(id) {
-            node.material.metallic_roughness_texture = Some(picture.into());
+            node.material_mut().metallic_roughness_texture = Some(picture.into());
         }
 
         let path = temp_path("roughness.glb");
@@ -410,7 +410,7 @@ mod tests {
         let texture = back
             .node(back.roots()[0])
             .unwrap()
-            .material
+            .material()
             .metallic_roughness_texture
             .clone()
             .expect("the picture was lost");
@@ -431,8 +431,8 @@ mod tests {
             sampler: Default::default(),
         };
         if let Some(node) = scene.node_mut(id) {
-            node.material.normal_texture = Some(picture.into());
-            node.material.normal_scale = 0.5;
+            node.material_mut().normal_texture = Some(picture.into());
+            node.material_mut().normal_scale = 0.5;
         }
 
         let path = temp_path("normal.glb");
@@ -440,7 +440,7 @@ mod tests {
         let back = load(&path).expect("load");
         let node = back.node(back.roots()[0]).unwrap();
         let texture = node
-            .material
+            .material()
             .normal_texture
             .clone()
             .expect("the picture was lost");
@@ -448,9 +448,9 @@ mod tests {
         assert_eq!(texture.mime, "image/png");
         // How much the picture changes the surface survives as well.
         assert!(
-            (node.material.normal_scale - 0.5).abs() < 1e-6,
+            (node.material().normal_scale - 0.5).abs() < 1e-6,
             "the scale of the normal was lost: {}",
-            node.material.normal_scale
+            node.material().normal_scale
         );
         std::fs::remove_file(&path).ok();
     }
@@ -582,7 +582,7 @@ mod tests {
     fn the_old_specular_glossiness_material_is_read_as_a_metallic_one() {
         let path = an_old_material_file("old-material-plain.gltf", false);
         let scene = load(&path).expect("load");
-        let material = &scene.node(scene.roots()[0]).unwrap().material;
+        let material = &scene.node(scene.roots()[0]).unwrap().material();
 
         // The colour of the surface is the diffuse colour.
         assert!((material.base_color[0] - 0.2).abs() < 1e-5, "{:?}", material.base_color);
@@ -602,7 +602,7 @@ mod tests {
     fn the_picture_of_a_shine_becomes_a_picture_of_numbers() {
         let path = an_old_material_file("old-material-shine.gltf", true);
         let scene = load(&path).expect("load");
-        let material = &scene.node(scene.roots()[0]).unwrap().material;
+        let material = &scene.node(scene.roots()[0]).unwrap().material();
 
         // The picture carries the whole of the roughness, so the number of
         // the material itself is left alone.
@@ -630,7 +630,7 @@ mod tests {
         let saved = temp_path("specular-glossiness-saved.glb");
         save(&scene, &saved).expect("save");
         let back = load(&saved).expect("load");
-        let material = &back.node(back.roots()[0]).unwrap().material;
+        let material = &back.node(back.roots()[0]).unwrap().material();
 
         // What came out is the same thing that went in.
         assert!((material.base_color[1] - 0.4).abs() < 1e-5);
@@ -660,8 +660,8 @@ mod tests {
             sampler: Default::default(),
         };
         if let Some(node) = scene.node_mut(id) {
-            node.material.base_color_texture = Some(picture.clone().into());
-            node.material.metallic_roughness_texture = Some(picture.into());
+            node.material_mut().base_color_texture = Some(picture.clone().into());
+            node.material_mut().metallic_roughness_texture = Some(picture.into());
         }
 
         let path = temp_path("shared.gltf");
@@ -688,17 +688,115 @@ mod tests {
             sampler: Default::default(),
         };
         if let Some(node) = scene.node_mut(id) {
-            node.material.base_color_texture = Some(picture.into());
+            node.material_mut().base_color_texture = Some(picture.into());
         }
 
         let path = temp_path("picture.gltf");
         save(&scene, &path).expect("save");
         let back = load(&path).expect("load");
-        let texture = back.node(back.roots()[0]).unwrap().material.base_color_texture.clone();
+        let texture = back.node(back.roots()[0]).unwrap().material().base_color_texture.clone();
         assert_eq!(
             texture.expect("the picture was lost").data.as_ref(),
             &[1u8, 2, 3, 4]
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A file whose mesh is made of two pieces, each with its own material.
+    fn a_file_of_two_pieces(name: &str) -> std::path::PathBuf {
+        let mut positions = Vec::new();
+        for point in [
+            0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0, 6.0, 0.0, 0.0, 5.0, 1.0,
+            0.0,
+        ] {
+            positions.extend_from_slice(&point.to_le_bytes());
+        }
+
+        let document = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "materials": [
+                {"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.1, 0.1, 1.0]}},
+                {"pbrMetallicRoughness": {"baseColorFactor": [0.1, 0.1, 0.8, 1.0]}}
+            ],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [
+                {"attributes": {"POSITION": 0}, "material": 0},
+                {"attributes": {"POSITION": 1}, "material": 1}
+            ]}],
+            "buffers": [{
+                "uri": format!(
+                    "data:application/octet-stream;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(&positions)
+                ),
+                "byteLength": positions.len()
+            }],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 36}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"}
+            ]
+        });
+
+        let path = temp_path(name);
+        std::fs::write(&path, serde_json::to_vec(&document).expect("json")).expect("write");
+        path
+    }
+
+    #[test]
+    fn a_mesh_of_several_pieces_keeps_all_of_them() {
+        let path = a_file_of_two_pieces("two-pieces.gltf");
+        let scene = load(&path).expect("load");
+        let node = scene.node(scene.roots()[0]).expect("node");
+        let mesh = node.mesh.as_ref().expect("mesh");
+
+        // Both pieces are read: the mesh holds the six corners of the two
+        // triangles, and not the three of one of them.
+        assert_eq!(mesh.vertex_count(), 6, "a piece of the mesh was lost");
+        assert_eq!(mesh.face_count(), 2, "a piece of the mesh was lost");
+
+        // Each piece is drawn with the material of the file.
+        assert_eq!(node.materials.len(), 2, "the materials were lost");
+        assert!((node.materials[0].base_color[0] - 0.8).abs() < 1e-5);
+        assert!((node.materials[1].base_color[2] - 0.8).abs() < 1e-5);
+
+        // The faces say which material they are drawn with.
+        assert_eq!(mesh.faces[0].material, Some(0));
+        assert_eq!(mesh.faces[1].material, Some(1));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_mesh_of_several_pieces_survives_the_trip() {
+        let path = a_file_of_two_pieces("two-pieces-trip.gltf");
+        let scene = load(&path).expect("load");
+
+        let out = temp_path("two-pieces-out.gltf");
+        save(&scene, &out).expect("save");
+        let back = load(&out).expect("load");
+
+        let node = back.node(back.roots()[0]).expect("node");
+        let mesh = node.mesh.as_ref().expect("mesh");
+        assert_eq!(
+            mesh.vertex_count(),
+            6,
+            "a piece of the mesh was lost on the way back"
+        );
+        assert_eq!(
+            mesh.face_count(),
+            2,
+            "a piece of the mesh was lost on the way back"
+        );
+        assert_eq!(
+            node.materials.len(),
+            2,
+            "the materials were lost on the way back"
+        );
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&out).ok();
     }
 }

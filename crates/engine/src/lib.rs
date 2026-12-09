@@ -324,7 +324,19 @@ impl Session {
     pub fn mesh(&self, id: NodeId) -> Result<&Mesh> {
         self.node(id)?
             .mesh
-            .as_ref()
+            .as_deref()
+            .ok_or(EngineError::NoMesh)
+    }
+
+    /// The mesh of the given node, shared.
+    ///
+    /// The mesh is behind an Arc, so holding on to it costs nothing: the
+    /// history can be pushed while the mesh is still held, and the mesh is
+    /// only copied when it is changed.
+    pub fn mesh_shared(&self, id: NodeId) -> Result<std::sync::Arc<Mesh>> {
+        self.node(id)?
+            .mesh
+            .clone()
             .ok_or(EngineError::NoMesh)
     }
 }
@@ -427,6 +439,21 @@ pub fn core_commands() -> Vec<CommandSpec> {
             run: run_file_open,
         },
         CommandSpec {
+            id: "file.reload",
+            label: "Reload Document",
+            menu: &["File", "Reload"],
+            shortcut: None,
+            params: r#"{"path":"optional path of the file"}"#,
+            enabled: |s| {
+                if s.document.is_none() {
+                    Err("there is no file to read the model from".into())
+                } else {
+                    Ok(())
+                }
+            },
+            run: run_file_reload,
+        },
+        CommandSpec {
             id: "file.save",
             label: "Save Model",
             menu: &["File", "Save"],
@@ -524,7 +551,7 @@ pub fn core_commands() -> Vec<CommandSpec> {
             label: "Set Material",
             menu: &["Object", "Material"],
             shortcut: None,
-            params: r#"{"node":"optional node id","color":[r,g,b],"roughness":number,"metallic":number}"#,
+            params: r#"{"node":"optional node id","color":[r,g,b],"roughness":number,"metallic":number,"slot":optional number}"#,
             enabled: |s| {
                 if s.selection.is_empty() {
                     Err("nothing is selected".into())
@@ -846,16 +873,40 @@ fn target_node(session: &Session, args: &Value) -> Result<NodeId> {
 /// history starts again, because the file is where the work is kept.
 fn run_file_open(session: &mut Session, args: &Value) -> Result<Value> {
     let path = param_string(args, "path")?;
-    let scene = alita_gltf::load(std::path::Path::new(&path))
+    // A file that is opened is a new document, so the history of the old
+    // one is of no use to the new one.
+    let result = read_document(session, &path)?;
+    session.undo.clear();
+    session.redo.clear();
+    Ok(result)
+}
+
+/// Read the document again, because the file on disk has changed.
+///
+/// The file is the document, so what is in it now is what the app works on.
+/// The state that was on the screen is remembered, so that the change can
+/// be undone like any other.
+fn run_file_reload(session: &mut Session, args: &Value) -> Result<Value> {
+    let path = match args.get("path").and_then(Value::as_str) {
+        Some(path) => path.to_string(),
+        None => session.document.clone().ok_or_else(|| {
+            EngineError::Operation("there is no file to read the model from".into())
+        })?,
+    };
+    session.push_undo();
+    read_document(session, &path)
+}
+
+/// Read a file into the session, and say what is in it.
+fn read_document(session: &mut Session, path: &str) -> Result<Value> {
+    let scene = alita_gltf::load(std::path::Path::new(path))
         .map_err(|e| EngineError::Operation(e.to_string()))?;
 
     session.scene = scene;
     session.selection.clear();
     session.mode = EditMode::Object;
     session.edit = None;
-    session.undo.clear();
-    session.redo.clear();
-    session.document = Some(path.clone());
+    session.document = Some(path.to_string());
 
     let summary = session.summary();
     // How many of the objects have a picture on them. The renderer does not
@@ -867,7 +918,7 @@ fn run_file_open(session: &mut Session, args: &Value) -> Result<Value> {
             session
                 .scene
                 .node(*id)
-                .map(|n| n.material.base_color_texture.is_some())
+                .map(|n| n.material().base_color_texture.is_some())
                 .unwrap_or(false)
         })
         .count();
@@ -998,23 +1049,25 @@ fn run_object_set_material(session: &mut Session, args: &Value) -> Result<Value>
     let color = param_vec3(args, "color", Vec3::new(0.8, 0.8, 0.82))?;
     let roughness = param_f32(args, "roughness", 0.6)?;
     let metallic = param_f32(args, "metallic", 0.0)?;
+    // The slot says which of the node's materials is set. Without one it
+    // is the first, which is the one the node is drawn with.
+    let slot = args.get("slot").and_then(Value::as_u64).unwrap_or(0) as u32;
     session.push_undo();
     if let Some(node) = session.scene.node_mut(id) {
         // The pictures of the material are kept: setting a colour is not
         // a reason to lose the textures that go with it.
-        let texture = node.material.base_color_texture.clone();
-        let metallic_roughness = node.material.metallic_roughness_texture.clone();
-        node.material = Material {
+        let normal_scale = node.material().normal_scale;
+        node.set_material_at(slot, Material {
             base_color: [color.x, color.y, color.z],
             roughness: roughness.clamp(0.0, 1.0),
             metallic: metallic.clamp(0.0, 1.0),
-            base_color_texture: texture,
-            metallic_roughness_texture: metallic_roughness,
-            normal_texture: node.material.normal_texture.clone(),
-            normal_scale: node.material.normal_scale,
-        };
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale,
+        });
     }
-    Ok(json!({"node": id.0}))
+    Ok(json!({"node": id.0, "slot": slot}))
 }
 
 fn run_object_set_visible(session: &mut Session, args: &Value) -> Result<Value> {
@@ -1071,7 +1124,7 @@ fn run_mesh_mode(session: &mut Session, args: &Value) -> Result<Value> {
 /// Select every vertex of the object being edited.
 fn run_mesh_select_all(session: &mut Session, _args: &Value) -> Result<Value> {
     let id = session.edit.as_ref().ok_or(EngineError::NotInEditMode)?.node;
-    let mesh: Mesh = session.mesh(id)?.clone();
+    let mesh = session.mesh_shared(id)?;
     let vertices: Vec<u32> = (0..mesh.vertex_count() as u32).collect();
 
     session.push_undo();
@@ -1095,7 +1148,7 @@ fn run_mesh_select_none(session: &mut Session, _args: &Value) -> Result<Value> {
 fn run_mesh_select_vertices(session: &mut Session, args: &Value) -> Result<Value> {
     let id = session.edit.as_ref().ok_or(EngineError::NotInEditMode)?.node;
     let vertices = param_indices(args, "vertices")?;
-    let mesh: Mesh = session.mesh(id)?.clone();
+    let mesh = session.mesh_shared(id)?;
     for &v in &vertices {
         if v as usize >= mesh.vertex_count() {
             return Err(EngineError::Operation(format!(
@@ -1116,7 +1169,7 @@ fn run_mesh_select_vertices(session: &mut Session, args: &Value) -> Result<Value
 fn run_mesh_select_edges(session: &mut Session, args: &Value) -> Result<Value> {
     let id = session.edit.as_ref().ok_or(EngineError::NotInEditMode)?.node;
     let edges = param_indices(args, "edges")?;
-    let mesh: Mesh = session.mesh(id)?.clone();
+    let mesh = session.mesh_shared(id)?;
     let available = mesh.edges().len();
     for &e in &edges {
         if e as usize >= available {
@@ -1137,7 +1190,7 @@ fn run_mesh_select_edges(session: &mut Session, args: &Value) -> Result<Value> {
 fn run_mesh_select_faces(session: &mut Session, args: &Value) -> Result<Value> {
     let id = session.edit.as_ref().ok_or(EngineError::NotInEditMode)?.node;
     let faces = param_indices(args, "faces")?;
-    let mesh: Mesh = session.mesh(id)?.clone();
+    let mesh = session.mesh_shared(id)?;
     for &f in &faces {
         if f as usize >= mesh.face_count() {
             return Err(EngineError::Operation(format!(
@@ -1161,7 +1214,7 @@ fn run_mesh_select_faces(session: &mut Session, args: &Value) -> Result<Value> {
 fn run_mesh_move_vertices(session: &mut Session, args: &Value) -> Result<Value> {
     let id = session.edit.as_ref().ok_or(EngineError::NotInEditMode)?.node;
     let offset = param_vec3(args, "offset", Vec3::ZERO)?;
-    let mesh: Mesh = session.mesh(id)?.clone();
+    let mesh = session.mesh_shared(id)?;
     let selection = session
         .edit
         .as_ref()
@@ -1180,7 +1233,7 @@ fn run_mesh_move_vertices(session: &mut Session, args: &Value) -> Result<Value> 
 
     session.push_undo();
     if let Some(node) = session.scene.node_mut(id) {
-        node.mesh = Some(moved);
+        node.mesh = Some(std::sync::Arc::new(moved));
     }
     Ok(json!({"node": id.0, "moved": vertices.len()}))
 }
@@ -1189,7 +1242,7 @@ fn run_mesh_move_vertices(session: &mut Session, args: &Value) -> Result<Value> 
 fn run_mesh_extrude_faces(session: &mut Session, args: &Value) -> Result<Value> {
     let id = session.edit.as_ref().ok_or(EngineError::NotInEditMode)?.node;
     let distance = param_f32(args, "distance", 1.0)?;
-    let mesh: Mesh = session.mesh(id)?.clone();
+    let mesh = session.mesh_shared(id)?;
     let selection = session
         .edit
         .as_ref()
@@ -1206,7 +1259,7 @@ fn run_mesh_extrude_faces(session: &mut Session, args: &Value) -> Result<Value> 
 
     session.push_undo();
     if let Some(node) = session.scene.node_mut(id) {
-        node.mesh = Some(extruded);
+        node.mesh = Some(std::sync::Arc::new(extruded));
     }
     Ok(json!({"node": id.0, "faces": faces.len()}))
 }
@@ -1222,7 +1275,7 @@ fn run_mesh_extrude(session: &mut Session, args: &Value) -> Result<Value> {
 
     session.push_undo();
     if let Some(node) = session.scene.node_mut(id) {
-        node.mesh = Some(extruded);
+        node.mesh = Some(std::sync::Arc::new(extruded));
     }
     Ok(json!({"node": id.0, "face": face}))
 }
@@ -1235,7 +1288,7 @@ fn run_mesh_subdivide(session: &mut Session, args: &Value) -> Result<Value> {
 
     session.push_undo();
     if let Some(node) = session.scene.node_mut(id) {
-        node.mesh = Some(subdivided);
+        node.mesh = Some(std::sync::Arc::new(subdivided));
     }
     Ok(json!({"node": id.0}))
 }
@@ -1245,7 +1298,12 @@ fn run_selection_set(session: &mut Session, args: &Value) -> Result<Value> {
     if session.scene.node(id).is_none() {
         return Err(EngineError::UnknownNode(id.0));
     }
-    session.selection = vec![id];
+    // The selection is part of the state the history keeps, so a change
+    // to it is a step of undo, the way it is in the edit mode.
+    if session.selection != vec![id] {
+        session.push_undo();
+        session.selection = vec![id];
+    }
     Ok(json!({"node": id.0}))
 }
 
@@ -1279,36 +1337,55 @@ fn run_selection_pick(session: &mut Session, args: &Value) -> Result<Value> {
     };
 
     let ray = alita_geom::Ray::new(origin, direction);
-    let Some((id, point)) = pick(&session.scene, &ray, &session.selection) else {
-        // Nothing under the ray: the selection goes, unless the pick was
-        // to add to it or to turn something in it on and off.
-        if mode == "replace" {
-            session.selection.clear();
-        }
-        return Ok(json!({"node": Value::Null}));
-    };
+    let hit = pick(&session.scene, &ray, &session.selection);
 
-    match mode {
-        "add" => {
-            if !session.selection.contains(&id) {
-                session.selection.push(id);
-            }
-        }
-        "toggle" => {
-            match session.selection.iter().position(|n| *n == id) {
-                Some(index) => {
-                    session.selection.remove(index);
+    let mut selection = session.selection.clone();
+    let mut result = json!({"node": Value::Null});
+    match hit {
+        Some((id, point)) => {
+            match mode {
+                "add" => {
+                    if !selection.contains(&id) {
+                        selection.push(id);
+                    }
                 }
-                None => session.selection.push(id),
+                "toggle" => {
+                    match selection.iter().position(|n| *n == id) {
+                        Some(index) => {
+                            selection.remove(index);
+                        }
+                        None => selection.push(id),
+                    }
+                }
+                _ => selection = vec![id],
+            }
+            result = json!({"node": id.0, "point": point.to_array()});
+        }
+        None => {
+            // Nothing under the ray: the selection goes, unless the pick
+            // was to add to it or to turn something in it on and off.
+            if mode == "replace" {
+                selection.clear();
             }
         }
-        _ => session.selection = vec![id],
     }
-    Ok(json!({"node": id.0, "point": point.to_array()}))
+
+    // The selection is part of the state the history keeps, so a change
+    // to it is a step of undo, the way it is in the edit mode.
+    if selection != session.selection {
+        session.push_undo();
+        session.selection = selection;
+    }
+    Ok(result)
 }
 
 fn run_selection_clear(session: &mut Session, _args: &Value) -> Result<Value> {
-    session.selection.clear();
+    // The selection is part of the state the history keeps, so a change
+    // to it is a step of undo.
+    if !session.selection.is_empty() {
+        session.push_undo();
+        session.selection.clear();
+    }
     Ok(json!({"ok": true}))
 }
 
@@ -1344,7 +1421,13 @@ fn run_viewport_set_shading(session: &mut Session, args: &Value) -> Result<Value
 fn run_viewport_orbit(session: &mut Session, args: &Value) -> Result<Value> {
     let yaw = param_f32(args, "yaw", 0.0)?.to_radians();
     let pitch = param_f32(args, "pitch", 0.0)?.to_radians();
-    let distance = param_f32(args, "distance", session.camera.position.length())?;
+    // The distance is how far the camera stands from the point it looks
+    // at, which is not the same as how far it stands from the world.
+    let distance = param_f32(
+        args,
+        "distance",
+        session.camera.position.distance(session.camera.target),
+    )?;
 
     let target = session.camera.target;
     let position = alita_geom::spherical_position(target, distance, yaw, pitch);
@@ -1576,6 +1659,126 @@ mod tests {
 
         dispatch(&mut s, &r, "object.add", &json!({"shape": "cube"})).expect("run");
         assert_eq!(s.redo_depth(), 0);
+    }
+
+    #[test]
+    fn a_reload_keeps_the_history_and_can_be_undone() {
+        let (mut s, r) = session_with_registry();
+        let path = std::env::temp_dir()
+            .join(format!("alita-engine-reload-{}.gltf", std::process::id()));
+
+        // A file with one object in it.
+        let mut document = alita_scene::Scene::new();
+        document.add_mesh("Only", alita_mesh::cube(1.0), None);
+        alita_gltf::save(&document, &path).expect("save");
+
+        dispatch(&mut s, &r, "object.add", &json!({"shape": "cube"})).expect("run");
+        let depth = s.undo_depth();
+        let before = s.scene.node_count();
+
+        dispatch(
+            &mut s,
+            &r,
+            "file.reload",
+            &json!({"path": path.to_string_lossy()}),
+        )
+        .expect("reload");
+        assert_eq!(s.scene.node_count(), 1, "the file was not read");
+        assert_eq!(
+            s.undo_depth(),
+            depth + 1,
+            "the reload threw the history away"
+        );
+
+        dispatch(&mut s, &r, "edit.undo", &json!({})).expect("undo");
+        assert_eq!(
+            s.scene.node_count(),
+            before,
+            "the reload could not be undone"
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn opening_a_file_starts_the_history_again() {
+        let (mut s, r) = session_with_registry();
+        let path = std::env::temp_dir()
+            .join(format!("alita-engine-open-{}.gltf", std::process::id()));
+
+        let mut document = alita_scene::Scene::new();
+        document.add_mesh("Only", alita_mesh::cube(1.0), None);
+        alita_gltf::save(&document, &path).expect("save");
+
+        dispatch(&mut s, &r, "object.add", &json!({"shape": "cube"})).expect("run");
+        assert!(s.undo_depth() > 0);
+
+        dispatch(
+            &mut s,
+            &r,
+            "file.open",
+            &json!({"path": path.to_string_lossy()}),
+        )
+        .expect("open");
+        assert_eq!(
+            s.undo_depth(),
+            0,
+            "the history of the old document was kept"
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_selection_is_a_step_of_the_history() {
+        let (mut s, r) = session_with_registry();
+        dispatch(&mut s, &r, "object.add", &json!({"shape": "cube"})).expect("run");
+        let added = s.scene.ids().last().expect("the new object");
+
+        dispatch(&mut s, &r, "selection.set", &json!({"node": added.0})).expect("run");
+        assert_eq!(s.selection, vec![added]);
+
+        dispatch(&mut s, &r, "edit.undo", &json!({})).expect("undo");
+        assert!(s.selection.is_empty(), "the selection was not undone");
+    }
+
+    #[test]
+    fn selecting_the_same_object_again_is_not_a_step() {
+        let (mut s, r) = session_with_registry();
+        dispatch(&mut s, &r, "selection.set", &json!({"node": 0})).expect("run");
+        let depth = s.undo_depth();
+
+        dispatch(&mut s, &r, "selection.set", &json!({"node": 0})).expect("run");
+        assert_eq!(
+            s.undo_depth(),
+            depth,
+            "a selection that changes nothing made a step of the history"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_does_not_copy_the_mesh() {
+        // The history keeps the meshes it has, so a snapshot of a big model
+        // costs nothing.
+        let (mut s, _r) = session_with_registry();
+        let before = s.scene.node(NodeId(0)).unwrap().mesh.clone().expect("a mesh");
+
+        s.push_undo();
+        let after = s
+            .undo
+            .last()
+            .expect("a snapshot")
+            .scene
+            .node(NodeId(0))
+            .unwrap()
+            .mesh
+            .clone()
+            .expect("a mesh");
+
+        assert!(
+            std::sync::Arc::ptr_eq(&before, &after),
+            "the mesh was copied for the snapshot"
+        );
     }
 
     #[test]

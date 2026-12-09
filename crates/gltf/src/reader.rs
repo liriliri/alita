@@ -9,7 +9,7 @@ use alita_mesh::{Face, Mesh};
 use alita_scene::{DecodedImage, Filter, Material, MaterialTexture, NodeId, Sampler, Scene, Wrap};
 
 use base64::Engine as _;
-use crate::json::{self, Document, MODE_TRIANGLES, SpecularGlossiness};
+use crate::json::{self, Document, MODE_TRIANGLES, Primitive, SpecularGlossiness};
 use crate::{GltfError, Result};
 
 /// The magic at the start of a GLB file.
@@ -349,17 +349,21 @@ fn build_node(
 
     let id = match node.mesh {
         Some(mesh) => {
-            let mesh = build_mesh(document, buffers, mesh)?;
-            scene.add_mesh(name, mesh, parent)
+            // A mesh may be made of several pieces, each with its own
+            // material. Every piece is read, and the faces of the mesh
+            // say which piece they came from.
+            let (mesh, materials) = build_mesh(document, buffers, path, mesh, pictures)?;
+            let id = scene.add_mesh(name, mesh, parent);
+            if let Some(target) = scene.node_mut(id) {
+                target.materials = materials;
+            }
+            id
         }
         None => scene.add_node(name, parent),
     };
 
     if let Some(target) = scene.node_mut(id) {
         target.transform = transform_of(node);
-        if let Some(material) = material_of(document, buffers, path, node.mesh, pictures) {
-            target.material = material;
-        }
     }
 
     for &child in &node.children {
@@ -396,7 +400,7 @@ fn transform_of(node: &json::Node) -> Transform {
     }
 }
 
-/// The material of a node, from the material of its mesh.
+/// The material of a piece of a mesh.
 ///
 /// The picture of the material is read as well, even though nothing draws it
 /// yet: a file saved without it has lost something the user had.
@@ -404,11 +408,9 @@ fn material_of(
     document: &Document,
     buffers: &[Vec<u8>],
     path: &Path,
-    mesh: Option<usize>,
+    primitive: &Primitive,
     pictures: &mut Pictures,
 ) -> Option<Material> {
-    let mesh = document.meshes.get(mesh?)?;
-    let primitive = mesh.primitives.first()?;
     let material = document.materials.get(primitive.material?)?;
 
     // The picture of the normal is the same in both workflows.
@@ -569,87 +571,135 @@ fn texture_of(
     }))
 }
 
-/// Build one mesh.
+/// Build one mesh, and the materials its pieces are drawn with.
 ///
-/// A mesh may be made of several pieces, each with its own material. Alita
-/// gives a node one material, so the first piece is the one that is read.
-fn build_mesh(document: &Document, buffers: &[Vec<u8>], index: usize) -> Result<Mesh> {
+/// A mesh may be made of several pieces, each with its own material. Every
+/// piece is read: the faces of the mesh say which piece they came from, by
+/// the slot of the material, so nothing of the file is left behind.
+fn build_mesh(
+    document: &Document,
+    buffers: &[Vec<u8>],
+    path: &Path,
+    index: usize,
+    pictures: &mut Pictures,
+) -> Result<(Mesh, Vec<Material>)> {
     let mesh = document.meshes.get(index).ok_or_else(|| {
         GltfError::Format(format!("the file has no mesh with the index {index}"))
     })?;
-    let primitive = mesh.primitives.first().ok_or_else(|| {
-        GltfError::Format(format!("the mesh with the index {index} has no pieces in it"))
-    })?;
-    if primitive.mode != MODE_TRIANGLES {
+    if mesh.primitives.is_empty() {
         return Err(GltfError::Format(format!(
-            "the mesh with the index {index} is not made of triangles, which is the only thing this crate reads"
+            "the mesh with the index {index} has no pieces in it"
         )));
     }
 
-    let positions_index = primitive.attributes.get("POSITION").ok_or_else(|| {
-        GltfError::Format(format!("the mesh with the index {index} has no positions"))
-    })?;
-    let positions = decode(document, buffers, *positions_index)?;
+    // The mesh has one set of normals, coordinates and tangents, so a
+    // piece that has none of them is given the neutral ones when another
+    // piece has some.
+    let has_normals = mesh.primitives.iter().any(|p| p.attributes.contains_key("NORMAL"));
+    let has_uvs = mesh.primitives.iter().any(|p| p.attributes.contains_key("TEXCOORD_0"));
+    let has_tangents = mesh
+        .primitives
+        .iter()
+        .any(|p| p.attributes.contains_key("TANGENT"));
 
     let mut out = Mesh::new();
-    for point in positions.values.chunks(3) {
-        out.add_vertex(Vec3::new(point[0], point[1], point[2]));
-    }
+    let mut materials: Vec<Material> = Vec::new();
 
-    if let Some(&normals_index) = primitive.attributes.get("NORMAL") {
-        let normals = decode(document, buffers, normals_index)?;
-        for normal in normals.values.chunks(3) {
-            out.normals.push(Vec3::new(normal[0], normal[1], normal[2]));
+    for primitive in &mesh.primitives {
+        if primitive.mode != MODE_TRIANGLES {
+            return Err(GltfError::Format(format!(
+                "the mesh with the index {index} is not made of triangles, which is the only thing this crate reads"
+            )));
         }
-    }
 
-    // The texture coordinates say where each corner of the mesh sits on
-    // the picture of its material.
-    if let Some(&uvs_index) = primitive.attributes.get("TEXCOORD_0") {
-        let uvs = decode(document, buffers, uvs_index)?;
-        let mut coordinates = Vec::with_capacity(out.vertex_count());
-        for uv in uvs.values.chunks(2) {
-            coordinates.push(Vec2::new(uv[0], uv[1]));
+        // The material of the piece is a slot of the node.
+        let slot = materials.len() as u32;
+        materials.push(
+            material_of(document, buffers, path, primitive, pictures).unwrap_or_default(),
+        );
+
+        let positions_index = primitive.attributes.get("POSITION").ok_or_else(|| {
+            GltfError::Format(format!("the mesh with the index {index} has no positions"))
+        })?;
+        let positions = decode(document, buffers, *positions_index)?;
+
+        // The vertices of the piece are put after the ones that are already
+        // there, and the faces of the piece point at them.
+        let first = out.vertex_count() as u32;
+        for point in positions.values.chunks(3) {
+            out.add_vertex(Vec3::new(point[0], point[1], point[2]));
         }
-        out.set_uvs(coordinates);
-    }
+        let count = out.vertex_count() as u32 - first;
 
-    // The tangents say which way the texture runs across the surface. A
-    // file that has none leaves them to be worked out while it is drawn.
-    if let Some(&tangents_index) = primitive.attributes.get("TANGENT") {
-        let tangents = decode(document, buffers, tangents_index)?;
-        let mut out_tangents = Vec::with_capacity(out.vertex_count());
-        for tangent in tangents.values.chunks(4) {
-            out_tangents.push([tangent[0], tangent[1], tangent[2], tangent[3]]);
+        if has_normals {
+            let mut piece = vec![Vec3::ZERO; count as usize];
+            if let Some(&normals_index) = primitive.attributes.get("NORMAL") {
+                let normals = decode(document, buffers, normals_index)?;
+                for (normal, slot) in normals.values.chunks(3).zip(piece.iter_mut()) {
+                    *slot = Vec3::new(normal[0], normal[1], normal[2]);
+                }
+            }
+            out.normals.extend(piece);
         }
-        out.set_tangents(out_tangents);
-    }
 
-    match primitive.indices {
-        Some(indices_index) => {
-            let indices = decode(document, buffers, indices_index)?;
-            for triangle in indices.values.chunks(3) {
-                out.faces.push(Face::new(vec![
-                    triangle[0] as u32,
-                    triangle[1] as u32,
-                    triangle[2] as u32,
-                ]));
+        // The texture coordinates say where each corner of the mesh sits on
+        // the picture of its material.
+        if has_uvs {
+            let mut piece = vec![Vec2::ZERO; count as usize];
+            if let Some(&uvs_index) = primitive.attributes.get("TEXCOORD_0") {
+                let uvs = decode(document, buffers, uvs_index)?;
+                for (uv, slot) in uvs.values.chunks(2).zip(piece.iter_mut()) {
+                    *slot = Vec2::new(uv[0], uv[1]);
+                }
+            }
+            out.uvs.extend(piece);
+        }
+
+        // The tangents say which way the texture runs across the surface. A
+        // file that has none leaves them to be worked out while it is drawn.
+        if has_tangents {
+            let mut piece = vec![[1.0, 0.0, 0.0, 1.0]; count as usize];
+            if let Some(&tangents_index) = primitive.attributes.get("TANGENT") {
+                let tangents = decode(document, buffers, tangents_index)?;
+                for (tangent, slot) in tangents.values.chunks(4).zip(piece.iter_mut()) {
+                    *slot = [tangent[0], tangent[1], tangent[2], tangent[3]];
+                }
+            }
+            out.tangents.extend(piece);
+        }
+
+        match primitive.indices {
+            Some(indices_index) => {
+                let indices = decode(document, buffers, indices_index)?;
+                for triangle in indices.values.chunks(3) {
+                    out.faces.push(Face::with_material(
+                        vec![
+                            first + triangle[0] as u32,
+                            first + triangle[1] as u32,
+                            first + triangle[2] as u32,
+                        ],
+                        Some(slot),
+                    ));
+                }
+            }
+            None => {
+                // A mesh with no indices is a list of triangles, one after
+                // the other.
+                for triangle in 0..count / 3 {
+                    out.faces.push(Face::with_material(
+                        vec![
+                            first + triangle * 3,
+                            first + triangle * 3 + 1,
+                            first + triangle * 3 + 2,
+                        ],
+                        Some(slot),
+                    ));
+                }
             }
         }
-        None => {
-            // A mesh with no indices is a list of triangles, one after the
-            // other.
-            for triangle in 0..out.vertex_count() / 3 {
-                out.faces.push(Face::new(vec![
-                    (triangle * 3) as u32,
-                    (triangle * 3 + 1) as u32,
-                    (triangle * 3 + 2) as u32,
-                ]));
-            }
-        }
     }
 
-    Ok(out)
+    Ok((out, materials))
 }
 
 /// A run of numbers, read out of an accessor.

@@ -90,11 +90,13 @@ pub fn extrude_face(mesh: &Mesh, face_index: usize, distance: f32) -> Result<Mes
         let b = source.indices[(i + 1) % vertices.len()];
         let a2 = ring[i];
         let b2 = ring[(i + 1) % vertices.len()];
-        out.add_face(vec![a, b, b2, a2]);
+        let wall = out.add_face(vec![a, b, b2, a2]);
+        // The wall belongs to the same material as the face it came from.
+        out.faces[wall as usize].material = source.material;
     }
 
     // The new top face, wound like the original.
-    out.faces[face_index] = Face::new(ring);
+    out.faces[face_index] = Face::with_material(ring, source.material);
     out.compute_normals();
     Ok(out)
 }
@@ -165,13 +167,15 @@ pub fn extrude_faces(
             }
             let a2 = ring[i];
             let b2 = ring[(i + 1) % count];
-            out.add_face(vec![a, b, b2, a2]);
+            let wall = out.add_face(vec![a, b, b2, a2]);
+            // The wall belongs to the same material as the face it came from.
+            out.faces[wall as usize].material = source.material;
         }
     }
 
     // Replace the selected faces with their extruded copies.
     for (fi, ring) in offset_map {
-        out.faces[fi] = Face::new(ring);
+        out.faces[fi] = Face::with_material(ring, mesh.faces[fi].material);
     }
     out.compute_normals();
     Ok(out)
@@ -222,7 +226,6 @@ pub fn subdivide(mesh: &Mesh) -> Result<Mesh, OpError> {
     }
 
     let mut out = Mesh::new();
-    out.material_slots = mesh.material_slots.clone();
 
     // Midpoints are shared between neighbouring faces, so they are keyed by the
     // edge they sit on.

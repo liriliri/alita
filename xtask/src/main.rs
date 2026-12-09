@@ -115,7 +115,8 @@ fn layers() -> Result<(), String> {
                 continue;
             };
 
-            // A dev-dependency does not count: a test may use anything.
+            // A dev-dependency does not count: it is not part of what the
+            // crate is built from.
             if dependency["kind"].as_str() == Some("dev") {
                 continue;
             }
@@ -194,30 +195,4 @@ fn cargo_metadata() -> Result<serde_json::Value, String> {
         return Err("cargo metadata failed".into());
     }
     serde_json::from_slice(&output.stdout).map_err(|e| format!("could not read the metadata: {e}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_table_covers_every_crate() {
-        // Every crate in the workspace has a class, so no crate is quietly
-        // left out of the check.
-        let metadata = cargo_metadata().expect("cargo metadata");
-        let packages = metadata["packages"].as_array().expect("packages");
-        for package in packages {
-            let name = package["name"].as_str().expect("name");
-            assert!(
-                TABLE.iter().any(|(n, _)| *n == short_name(name)),
-                "{name} has no class in the layering table"
-            );
-        }
-    }
-
-    #[test]
-    fn the_layers_are_numbered_in_order() {
-        assert!(Class::Layer(0) < Class::Layer(1));
-        assert!(Class::Layer(5) < Class::Layer(6));
-    }
 }

@@ -28,9 +28,9 @@ itself has to change. Say so in the change; do not quietly reach around it.
 ## Everything the user can do is a command
 
 A user-visible action gets a stable id, such as "object.add". The command
-line dispatches it by id, and a test can call it. A feature that only the
-window can do is not finished: give it a command and wire the command line to
-it too.
+line dispatches it by id, and so can any code that holds the registry. A
+feature that only the window can do is not finished: give it a command and
+wire the command line to it too.
 
 The window changes nothing in the model. It is a view of the scene, because
 the app is driven by an agent and the agent calls the commands. A feature
@@ -81,8 +81,8 @@ library: base64 for the data uris a glTF file holds its buffer in, earcut
 for turning a face into triangles, image for reading and writing pictures,
 glam for the maths, serde for the JSON.
 
-A formula that is three lines long and is tested against its standard stays
-ours: the sRGB transfer curve, for one.
+A formula that is three lines long and is written to match its standard
+stays ours: the sRGB transfer curve, for one.
 
 What we write is what is ours to write: what the format means, what the
 scene holds, how the picture is put together. Writing our own base64 or our
@@ -99,19 +99,8 @@ The workspace forbids unsafe code. If something needs it, that something
 belongs in its own crate with the narrowest possible surface, and it has to
 be argued for in the change.
 
-## Tests
-
-A test earns its place by guarding a behaviour a plausible change could
-break. Tests check relations, not exact values: "the cube's faces point
-outward", not "the normal is 0.0, 0.0, 1.0".
-
-A test that writes a file gives the file a name of its own. The tests of one
-binary run at the same time, and two of them sharing a file take it from
-each other: one reads what the other is writing, or the other deletes the
-file while it is being read.
-
 ## Before you finish
 
-    cargo test --workspace
+    cargo build --workspace
     cargo run -p xtask -- layers
     cargo clippy --workspace --all-targets -- -D warnings

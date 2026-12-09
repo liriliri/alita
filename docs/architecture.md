@@ -33,7 +33,7 @@ not.
 The engine holds the scene, the selection and the history. It has no idea
 that a window exists.
 
-That is not tidiness. It means every feature can be tested without a window,
+That is not tidiness. It means every feature can be driven without a window,
 a GPU or a display; the command line can do everything the window does,
 because both dispatch the same commands; and the rendering can be replaced
 without touching the modelling.
@@ -283,9 +283,9 @@ view. Dragging in the viewport turns it around the target.
 The angles follow one convention everywhere: the camera sits at x = r
 cos(yaw) cos(pitch), y = r sin(pitch) and z = r sin(yaw) cos(pitch), so the
 yaw is the angle atan2(z, x). The pointer drag is the orbit command, so the
-command line turns the view the way the pointer does, and a test holds the
-two to each other. The distance of the camera is how far it stands from the
-point it looks at, and not how far it stands from the world.
+command line turns the view the way the pointer does. The distance of the
+camera is how far it stands from the point it looks at, and not how far it
+stands from the world.
 
 A drag reads the camera's angles when the drag starts and adds the pointer's
 travel to them. It does not read them back every frame: the camera's own
@@ -316,8 +316,7 @@ model.
 The sign of that travel is the one that makes the model follow the mouse:
 dragging to the right turns the model to the right, and dragging down tips
 it towards the viewer. The camera travels the other way round, because the
-camera is the thing that moves. A test holds that relation down, by asking
-where a point of the model under the cursor ends up on the screen.
+camera is the thing that moves.
 
 ## Where the colour is turned from light into pixels
 
@@ -461,8 +460,8 @@ Three things look like wheels and are not:
   all that is needed to see what the agent wrote. A file watcher would bring a
   thread and a platform layer for it.
 - The transfer curve between linear light and gamma encoded pixels is three
-  lines each way, written once in Rust and once in the shader, and tested
-  against the standard curve. The colour libraries that exist, moxcms and
+  lines each way, written once in Rust and once in the shader, and written to
+  match the standard curve. The colour libraries that exist, moxcms and
   palette, manage whole colour spaces, and this program has two of them.
 
 The libraries do their own work with unsafe inside them, as wgpu does. Ours

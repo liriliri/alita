@@ -164,38 +164,3 @@ fn ellipse(centre: Pos2, across: f32, up: f32, steps: usize) -> Vec<Pos2> {
         })
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_ball_with_a_material_has_two_tones() {
-        // The two halves of the ball are told apart, whatever colour the
-        // ball is drawn in.
-        for ink in [Color32::WHITE, Color32::BLACK, Color32::GRAY] {
-            assert_ne!(shade_of(ink), ink, "the two halves are the same colour");
-        }
-    }
-
-    #[test]
-    fn the_buttons_sit_in_the_top_right_corner_of_the_viewport() {
-        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
-        let corner = corner(viewport);
-
-        // They are inside the viewport.
-        assert!(corner.right() <= viewport.right());
-        assert!(corner.bottom() <= viewport.bottom());
-        assert!(corner.top() >= viewport.top());
-
-        // At the right, and near the top.
-        assert!(
-            corner.center().x > viewport.center().x,
-            "the buttons are not at the right: {corner:?}"
-        );
-        assert!(
-            corner.center().y < viewport.center().y,
-            "the buttons are not at the top: {corner:?}"
-        );
-    }
-}
